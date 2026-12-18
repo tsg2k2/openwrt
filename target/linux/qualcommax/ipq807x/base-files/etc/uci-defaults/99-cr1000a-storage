@@ -8,9 +8,14 @@
 #   was. rootfs_data (p24) is OpenWrt's overlay once a sysupgrade has moved
 #   it there (no fstools_ignore_partname on the kernel command line); until
 #   then a unit keeps the overlay after the squashfs and mounts p24 (stock's
-#   scratch partition) read-only like the others.
+#   scratch partition) read-only like the others. A system that runs from RAM
+#   (an initramfs image, or one started by kexec from the stock firmware) has
+#   no overlay on the eMMC at all, so p24 is stock's there too and stays
+#   read-only: mounted read-write, its journal was replayed and the stock
+#   firmware came up factory reset.
 # - The 3 GB "data" partition becomes OpenWrt storage at /mnt/data. It is
-#   formatted only while it still holds the stock firmware's LUKS container;
+#   formatted only while it still holds the stock firmware's LUKS container,
+#   and only by a system installed on the eMMC, never by one running from RAM;
 #   anything else on it is left alone. The stock firmware recreates its own
 #   container when it boots and cannot open the partition.
 
@@ -36,8 +41,12 @@ uci -q batch <<-EOF2
 	set fstab.@global[0].auto_swap='1'
 EOF2
 
+# Installed on the eMMC: the root is the squashfs at /rom with an overlay
+installed=0
+grep -q '^[^ ]* /rom squashfs ' /proc/mounts && installed=1
+
 ro_parts="rootfs_1 0:WIFIFW_1"
-if grep -q fstools_ignore_partname=1 /proc/cmdline; then
+if [ "$installed" = 0 ] || grep -q fstools_ignore_partname=1 /proc/cmdline; then
 	ro_parts="$ro_parts rootfs_data"
 else
 	uci -q delete fstab.cr1000a_ro_rootfs_data
@@ -59,7 +68,9 @@ for name in $ro_parts; do
 done
 
 dev=$(part_by_name data)
-if [ -n "$dev" ]; then
+if [ -n "$dev" ] && [ "$installed" = 0 ]; then
+	logger -t cr1000a-storage "running from RAM: /dev/$dev left as it is"
+elif [ -n "$dev" ]; then
 	magic=$(dd if=/dev/$dev bs=6 count=1 2>/dev/null | hexdump -v -e '6/1 "%02x"')
 	label=$(block info /dev/$dev 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
 	if [ "$magic" = "4c554b53babe" ]; then
