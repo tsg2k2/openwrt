@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+
+# Threaded NAPI on the EDMA conduit: the packets the main CPU handles itself
+# (a WireGuard tunnel, anything the hardware does not offload) are polled in
+# kernel threads the scheduler can move, instead of in the softirq of the one
+# CPU the ring interrupts. WireGuard through the router: 0.95 -> 1.13 Gbit/s
+# encrypting, 1.20 -> 1.46 decrypting; wired NAT and Wi-Fi on the CPU path
+# unchanged. Turn off with: uci set network.globals.threaded_napi=0
+
+START=21
+
+boot() {
+	[ "$(board_name)" = "verizon,cr1000a" ] || return 0
+	[ "$(uci -q get network.globals.threaded_napi)" = 0 ] && return 0
+	[ -e /sys/class/net/eth0/threaded ] && echo 1 > /sys/class/net/eth0/threaded
+}

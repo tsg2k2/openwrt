@@ -1,0 +1,86 @@
+#!/bin/sh
+# Default storage behaviour for the Verizon CR1000A. Runs after block-mount's
+# own 10-fstab uci-default has generated /etc/config/fstab via `block detect`.
+#
+# - Hotplugged (USB) filesystems are mounted automatically.
+# - The stock firmware's slot B (rootfs_1, 0:WIFIFW_1) is mounted read-only
+#   if at all, journal untouched, so the stock firmware stays bootable as it
+#   was. rootfs_data (p24) is OpenWrt's overlay once a sysupgrade has moved
+#   it there (no fstools_ignore_partname on the kernel command line); until
+#   then a unit keeps the overlay after the squashfs and mounts p24 (stock's
+#   scratch partition) read-only like the others.
+# - The 3 GB "data" partition becomes OpenWrt storage at /mnt/data. It is
+#   formatted only while it still holds the stock firmware's LUKS container;
+#   anything else on it is left alone. The stock firmware recreates its own
+#   container when it boots and cannot open the partition.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "verizon,cr1000a" ] || exit 0
+
+DATA_LABEL=owrt-data
+
+part_by_name() {
+	local u
+	for u in /sys/class/block/mmcblk0p*/uevent; do
+		grep -qx "PARTNAME=$1" "$u" && { basename "${u%/uevent}"; return 0; }
+	done
+	return 1
+}
+
+[ -f /etc/config/fstab ] || /sbin/block detect > /etc/config/fstab
+uci -q get fstab.@global[0] >/dev/null || uci -q add fstab global
+uci -q batch <<-EOF2
+	set fstab.@global[0].anon_mount='1'
+	set fstab.@global[0].auto_mount='1'
+	set fstab.@global[0].auto_swap='1'
+EOF2
+
+ro_parts="rootfs_1 0:WIFIFW_1"
+if grep -q fstools_ignore_partname=1 /proc/cmdline; then
+	ro_parts="$ro_parts rootfs_data"
+else
+	uci -q delete fstab.cr1000a_ro_rootfs_data
+fi
+
+for name in $ro_parts; do
+	dev=$(part_by_name "$name") || continue
+	sec=cr1000a_ro_$(echo "$name" | tr -c 'a-zA-Z0-9\n' '_')
+	# noload (do not replay a journal) is for ext4; squashfs refuses the option
+	opts=ro,noload
+	block info "/dev/$dev" 2>/dev/null | grep -q 'TYPE="squashfs"' && opts=ro
+	uci -q batch <<-EOF2
+		set fstab.$sec=mount
+		set fstab.$sec.device='/dev/$dev'
+		set fstab.$sec.target='/mnt/$dev'
+		set fstab.$sec.options='$opts'
+		set fstab.$sec.enabled='1'
+	EOF2
+done
+
+dev=$(part_by_name data)
+if [ -n "$dev" ]; then
+	magic=$(dd if=/dev/$dev bs=6 count=1 2>/dev/null | hexdump -v -e '6/1 "%02x"')
+	label=$(block info /dev/$dev 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
+	if [ "$magic" = "4c554b53babe" ]; then
+		if mkfs.ext4 -F -q -L "$DATA_LABEL" /dev/$dev; then
+			logger -t cr1000a-storage "formatted /dev/$dev (stock data) as ext4 $DATA_LABEL"
+		else
+			logger -t cr1000a-storage "formatting /dev/$dev failed"
+		fi
+	elif [ "$label" != "$DATA_LABEL" ]; then
+		logger -t cr1000a-storage "/dev/$dev holds neither the stock container nor $DATA_LABEL: left alone"
+	fi
+	uci -q batch <<-EOF2
+		set fstab.cr1000a_data=mount
+		set fstab.cr1000a_data.label='$DATA_LABEL'
+		set fstab.cr1000a_data.target='/mnt/data'
+		set fstab.cr1000a_data.options='rw,noatime'
+		set fstab.cr1000a_data.check_fs='1'
+		set fstab.cr1000a_data.enabled='1'
+	EOF2
+fi
+
+uci -q commit fstab
+
+exit 0
