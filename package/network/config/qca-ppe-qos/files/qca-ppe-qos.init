@@ -104,6 +104,28 @@ wan_port() {
 	[ -n "$dev" ] && [ -s "/sys/class/net/$dev/phys_switch_id" ] && echo "$dev"
 }
 
+# The port of a switch cascaded below another one (the CR1000A's RTL9303 hangs
+# off the PPE's lan port) has the conduit it rides as its lower device. Its own
+# switch has no engine that rewrites a header, so a marking rule for it is
+# refused there (forum #1446: WAN moved onto lan1, every filter refused). Its
+# traffic crosses the PPE at the conduit, whose engine does the marking.
+conduit_of() {
+	local l
+	for l in /sys/class/net/$1/lower_*; do
+		[ -s "$l/phys_switch_id" ] && { echo "${l##*/lower_}"; return 0; }
+	done
+	return 1
+}
+
+# The ports whose engine takes the marking rules: every switch port that is not
+# itself behind a cascade.
+mark_ports() {
+	local p
+	for p in $(switch_ports); do
+		conduit_of "$p" >/dev/null || echo "$p"
+	done
+}
+
 # One flower filter per ECN codepoint. $1=port $2=protocol $3=ip_proto
 # $4=match $5=tos byte $6=internal priority, empty where the map has none
 add_filter() {
@@ -323,6 +345,58 @@ wifi_clear() {
 	tc filter del dev "$1" egress pref $((PREF_BASE + 1)) >/dev/null 2>&1
 }
 
+# Devices first ('config device'): every connection a listed device opens goes in the
+# PPE's top band (priority 8: ahead of the bulk on a shaped port) and, with the NSS Wi-Fi
+# offload, on a video Wi-Fi priority to it. The switch's classifier cannot do this on the
+# download half of a NATed connection - it arrives addressed to the router - so it is done
+# where the flow is born: the device's first packet marks the connection (one conntrack mark
+# bit), every packet of a marked connection gets the priority, and the flowtable carries the
+# priority of the packet that creates the flow into its hardware entry, for both directions.
+# Runs before fw4 and the Wi-Fi fast path add the flow. New connections only: an offloaded
+# one keeps the priority it was given.
+DEV_PRIO=8
+DEV_CTBIT=0x10000000
+
+valid_mac() {
+	case "$1" in
+	[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) return 0 ;;
+	esac
+	return 1
+}
+
+add_device() {
+	local cfg="$1" enabled name m
+
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" = 1 ] || return 0
+	config_get name "$cfg" name "$cfg"
+	config_list_foreach "$cfg" mac add_device_mac
+}
+add_device_mac() {
+	valid_mac "$1" || { logger -t qca-ppe-qos "device mac '$1' is not a MAC address, skipped"; return 0; }
+	DEV_MACS="${DEV_MACS:+$DEV_MACS, }$1"
+	DEV_N=$((DEV_N + 1))
+}
+
+apply_devices() {
+	DEV_MACS=""
+	DEV_N=0
+	config_foreach add_device device
+	nft delete table inet qca_ppe_qos 2>/dev/null
+	[ -n "$DEV_MACS" ] || return 0
+	nft -f - <<-EOF || { logger -t qca-ppe-qos "devices first: nftables refused the table"; return 0; }
+		table inet qca_ppe_qos {
+			set first { type ether_addr; elements = { $DEV_MACS } }
+			chain forward {
+				type filter hook forward priority mangle; policy accept;
+				ether saddr @first ct mark set ct mark or $DEV_CTBIT
+				ct mark and $DEV_CTBIT == $DEV_CTBIT meta priority set 0:$(printf '%x' $DEV_PRIO)
+			}
+		}
+	EOF
+	logger -t qca-ppe-qos "devices first: $DEV_N address(es)"
+}
+
 apply() {
 	local len prio pairs="" port dev
 
@@ -335,6 +409,8 @@ apply() {
 	# path as stop rather than programming half of it.
 	# 'enabled' switches the marking rules only: the DSCP maps and the
 	# small-packet priority below stay, as the LuCI page says.
+
+	apply_devices
 
 	if [ -w "$PARAM_DIR/small_pkt_len" ]; then
 		echo "$prio" > "$PARAM_DIR/small_pkt_prio"
@@ -387,9 +463,16 @@ apply() {
 
 	flush_filters
 
-	WAN_PORT=$(wan_port)
+	WAN_DEV=$(wan_port)
+	WAN_PORT=$(conduit_of "$WAN_DEV") || WAN_PORT=$WAN_DEV
 	[ -n "$WAN_PORT" ] ||
 		logger -t qca-ppe-qos "the uplink is not a switch port; every rule's download half is skipped - set qca-ppe-qos.global.wan_port"
+	# An uplink behind the cascade shares its conduit with the LAN ports there,
+	# and no tag tells them apart at the engine (it classifies after the tag is
+	# gone), so the download half also marks a matching routed reply from a
+	# LAN host behind the cascade. The conduit keeps the upload half as well.
+	[ "$WAN_PORT" = "$WAN_DEV" ] ||
+		logger -t qca-ppe-qos "the uplink $WAN_DEV is behind $WAN_PORT; the download half is applied there"
 
 	# The uplink port carries the download half of every rule, which is what
 	# a mark is actually worth here: it picks the egress queue toward the
@@ -404,8 +487,8 @@ apply() {
 	config_get_bool MARK_UPLOAD global mark_upload 0
 	MARK_PORTS=""
 	if [ "$MARK_UPLOAD" = 1 ]; then
-		for port in $(switch_ports); do
-			[ "$port" = "$WAN_PORT" ] || MARK_PORTS="$MARK_PORTS $port"
+		for port in $(mark_ports); do
+			[ "$port" = "$WAN_DEV" ] || MARK_PORTS="$MARK_PORTS $port"
 		done
 	fi
 
@@ -430,8 +513,11 @@ apply() {
 	# entry. Say what fitted, so that a rule quietly missing from half the
 	# ports is visible.
 	logger -t qca-ppe-qos "marking rules: $INSTALLED filters installed, $SKIPPED refused"
-	[ "$SKIPPED" = 0 ] ||
+	if [ $((INSTALLED + SKIPPED)) -ge $ACL_MAX ]; then
 		logger -t qca-ppe-qos "the switch classifier is full; disable rules or narrow their port lists"
+	elif [ "$SKIPPED" != 0 ]; then
+		logger -t qca-ppe-qos "the switch refused $SKIPPED filters, see the lines above"
+	fi
 }
 
 EXTRA_COMMANDS="wifi_dev"
@@ -469,6 +555,7 @@ teardown() {
 	local dev
 
 	flush_filters
+	nft delete table inet qca_ppe_qos 2>/dev/null
 	[ -w "$PARAM_DIR/small_pkt_len" ] && echo 0 > "$PARAM_DIR/small_pkt_len"
 	command -v dcb >/dev/null &&
 		for dev in $(switch_ports); do

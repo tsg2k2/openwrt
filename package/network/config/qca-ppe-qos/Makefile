@@ -22,8 +22,10 @@ define Package/qca-ppe-qos/description
 Configures the classifiers that pick a hardware egress queue on the
 Qualcomm PPE: per-port DSCP-to-priority maps (via dcb app) and the
 switch's small-packet priority, so latency-sensitive traffic is served
-past the bulk queue of a shaped port. Pairs with sqm-scripts' hw_ppe.qos,
-which owns the rates and the bulk queue depth, or ppe_cake.qos.
+past the bulk queue of a shaped port, and the devices whose every
+connection goes first. Ships sqm-scripts' hw_ppe.qos, which puts SQM's
+rates in the switch: the upload on the uplink port's hardware shaper,
+the download on its ingress policer.
 endef
 
 define Build/Compile
@@ -39,6 +41,9 @@ define Package/qca-ppe-qos/install
 	$(INSTALL_BIN) ./files/qca-ppe-qos.init $(1)/etc/init.d/qca-ppe-qos
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
 	$(INSTALL_DATA) ./files/qca-ppe-qos.hotplug $(1)/etc/hotplug.d/net/20-qca-ppe-qos
+	$(INSTALL_DIR) $(1)/usr/lib/sqm $(1)/etc/uci-defaults
+	$(INSTALL_DATA) ./files/hw_ppe.qos ./files/hw_ppe.qos.help $(1)/usr/lib/sqm/
+	$(INSTALL_BIN) ./files/qca-ppe-qos-sqm.defaults $(1)/etc/uci-defaults/80-qca-ppe-qos-sqm
 endef
 
 $(eval $(call BuildPackage,qca-ppe-qos))
