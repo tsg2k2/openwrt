@@ -1,0 +1,77 @@
+rtl_otto: unknown unicast reaches the Ethernet CPU port
+
+Upstream floods unknown unicast to the front ports only and traps a
+standalone port's lookup misses to the CPU. On the CR1000A the CPU port
+is an Ethernet link to the SoC, whose bridge also holds the Wi-Fi ports,
+and a trap goes to the silicon CPU port, which that link does not use.
+A LAN host's unicast to a Wi-Fi client the switch has not learned was
+dropped until the client next sent through the host (1 of 200 packets
+arrived after its FDB entry went), and a standalone port's misses would
+never reach the host. Keep the CPU port in the unknown unicast flood and
+forward lookup misses, as before. The miss action then never changes, so
+the host flood hook, which DSA calls in atomic context, leaves the
+register alone: over SPI the write sleeps, and doing it under the lookup
+miss spinlock hung the boot.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 0e3d0cf..cc3088e 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -131,7 +131,10 @@ static void otto_dsa_port_set_host_flood(struct dsa_switch *ds, int port, bool u
+ 	scoped_guard(spinlock_bh, &priv->uc_lm_lock)
+ 		priv->ports[port].host_uc_flood = uc;
+ 
++#ifndef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* Over SPI the register write sleeps; misses are always forwarded there */
+ 	otto_l2_port_sync_uc_lm(priv, port);
++#endif
+ }
+ 
+ static int otto_dsa_83xx_setup(struct dsa_switch *ds)
+diff --git a/dsa/otto_l2.c b/dsa/otto_l2.c
+index f5d0dce..c1f93fa 100644
+--- a/dsa/otto_l2.c
++++ b/dsa/otto_l2.c
+@@ -126,6 +126,14 @@ void otto_l2_port_sync_uc_lm(struct otto_dsa_priv *priv, int port)
+ 	if (!priv->ports[port].phy && !priv->ports[port].has_pcs)
+ 		return;
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* A trap goes to the silicon CPU port, which an Ethernet-attached
++	 * host does not use; the flood reaches it through the port's VLAN.
++	 * The action never changes, and the register sits behind SPI, which
++	 * sleeps: no lock around it, and no callers in atomic context.
++	 */
++	action = OTTO_L2_ACTION_FORWARD;
++#else
+ 	guard(spinlock_bh)(&priv->uc_lm_lock);
+ 
+ 	if (priv->ports[port].bridged)
+@@ -135,6 +143,7 @@ void otto_l2_port_sync_uc_lm(struct otto_dsa_priv *priv, int port)
+ 		action = OTTO_L2_ACTION_TRAP2CPU;
+ 	else
+ 		action = OTTO_L2_ACTION_DROP;
++#endif
+ 
+ 	priv->r->l2_set_uc_lm_act(priv, port, action);
+ }
+@@ -987,9 +996,18 @@ void otto_l2_930x_learning_setup(struct otto_dsa_priv *priv)
+ 	/* Portmask for flooding broadcast traffic (CPU included) */
+ 	regmap_write(priv->map, RTL930X_L2_BC_FLD_PMSK, RTL930X_MC_PMASK_ALL_PORTS);
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* The CPU port is an Ethernet link to a host whose bridge also holds
++	 * ports outside this switch (Wi-Fi): a lookup miss may be for one of
++	 * them, so unknown unicast floods to the CPU port too.
++	 */
++	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
++		     RTL930X_MC_PMASK_ALL_PORTS);
++#else
+ 	/* Unknown unicast: front-panel ports only, no CPU soft-trap */
+ 	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
+ 		     RTL930X_MC_PMASK_FRONT_PORTS);
++#endif
+ 
+ 	/* Limit learning to maximum: 32k entries, after that just flood (bits 0-1) */
+ 	regmap_write(priv->map, RTL930X_L2_LRN_CONSTRT_CTRL, (0x7fff << 2) | 0);
