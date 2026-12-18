@@ -1,0 +1,13 @@
+--- a/src/functions.sh	2026-10-19 17:08:26.618367373 -0400
++++ b/src/functions.sh	2026-10-19 17:08:26.627364902 -0400
+@@ -239,7 +239,9 @@
+     # we could not detect an associated IFB for CUR_IF
+     if [ -z "${CUR_IFB}" ]; then
+         TMP=$( $TC_BINARY -p filter show parent ffff: dev ${CUR_IF} )
+-        if [ ! -z "${TMP}" ]; then
++        # filters that redirect nowhere (hardware marking or policing rules
++        # sharing the ingress qdisc) are not a failed parse
++        if echo "${TMP}" | grep -q mirred; then
+             # oops, there is output but we failed to properly parse it? Ask for a user report
+             sqm_error "#---- CUT HERE ----#"
+             sqm_error "get_ifb_associated_with_if failed to extrect the ifb name from:"
