@@ -1,0 +1,43 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Date: Thu, 17 Dec 2026 19:31:48 -0500
+Subject: [PATCH] monitor: check the libpcap return values
+
+libpcap 1.11 declares pcap_compile(), pcap_setfilter() and pcap_loop()
+with warn_unused_result, and usteer builds with -Werror, so ap-monitor
+no longer compiles. Report a filter that cannot be set and a capture
+that fails instead of ignoring them.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+ monitor.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/monitor.c b/monitor.c
+index 6257837..8a09f95 100644
+--- a/monitor.c
++++ b/monitor.c
+@@ -190,8 +190,12 @@ int main(int argc, char **argv)
+ 			return 1;
+ 	}
+ 
+-	pcap_compile(pcap, &fp, "port "APMGR_PORT_STR, 1, PCAP_NETMASK_UNKNOWN);
+-	pcap_setfilter(pcap, &fp);
++	if (pcap_compile(pcap, &fp, "port "APMGR_PORT_STR, 1, PCAP_NETMASK_UNKNOWN) < 0 ||
++	    pcap_setfilter(pcap, &fp) < 0) {
++		fprintf(stderr, "Failed to set the packet filter: %s\n", pcap_geterr(pcap));
++		pcap_close(pcap);
++		return 1;
++	}
+ 
+ 	switch (pcap_datalink(pcap)) {
+ 	case DLT_EN10MB:
+@@ -205,7 +209,8 @@ int main(int argc, char **argv)
+ 		return -1;
+ 	}
+ 
+-	pcap_loop(pcap, 0, recv_packet, NULL);
++	if (pcap_loop(pcap, 0, recv_packet, NULL) == PCAP_ERROR)
++		fprintf(stderr, "Capture failed: %s\n", pcap_geterr(pcap));
+ 	pcap_close(pcap);
+ 
+ 	return 0;
