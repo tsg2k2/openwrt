@@ -1,0 +1,22 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: LEDs on the RTL8226B-CG/RTL8221B-CG
+
+The RTL8221B-VB/VM entries drive their LEDs through the VEND2 LED
+control registers (0xd032 onwards); the -CG has the same registers, so
+give its entry the same LED ops, and a board can describe its port LEDs.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -4356,6 +4356,10 @@
+ 		.set_tunable	= rtl8221b_cg_set_tunable,
+ 		.cable_test_start = rtl8221b_cg_cable_test_start,
+ 		.cable_test_get_status = rtl8221b_cg_cable_test_get_status,
++		.led_brightness_set = rtl822xb_led_brightness_set,
++		.led_hw_is_supported = rtl822xb_led_hw_is_supported,
++		.led_hw_control_get = rtl822xb_led_hw_control_get,
++		.led_hw_control_set = rtl822xb_led_hw_control_set,
+ 	}, {
+ 		.match_phy_device = rtl8221b_vb_cg_match_phy_device,
+ 		.name		= "RTL8221B-VB-CG 2.5Gbps PHY",

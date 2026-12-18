@@ -1,0 +1,90 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: lift the RTL8221B over-temperature speed limit
+
+Above its threshold (temp1_max, 120 C by default) the RTL8221B latches
+an over-temperature alarm and links at 1G at most until the alarm is
+cleared. The driver clears it once, at probe, so after a heat event the
+port stays at 1G until the next reboot.
+
+Clear a latched alarm in config_aneg once the PHY is below the threshold
+again, and restart autonegotiation if one was cleared. Any renegotiation
+(ethtool -r, a speed or advertisement change) then gets the full speed
+back.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek.h
++++ b/drivers/net/phy/realtek/realtek.h
+@@ -19,4 +19,13 @@
+ 
+ int rtl822x_hwmon_init(struct phy_device *phydev);
+ 
++#if IS_ENABLED(CONFIG_REALTEK_PHY_HWMON)
++int rtl822x_hwmon_clear_alarm(struct phy_device *phydev);
++#else
++static inline int rtl822x_hwmon_clear_alarm(struct phy_device *phydev)
++{
++	return 0;
++}
++#endif
++
+ #endif /* REALTEK_H */
+--- a/drivers/net/phy/realtek/realtek_hwmon.c
++++ b/drivers/net/phy/realtek/realtek_hwmon.c
+@@ -91,6 +91,41 @@
+ 	.info = rtl822x_hwmon_info,
+ };
+ 
++/*
++ * Above its threshold the PHY latches the over-temperature alarm and links
++ * at 1G at most until the alarm is cleared, even once it has cooled down.
++ * Clear a latched alarm when the PHY is below the threshold again.
++ *
++ * Return: 1 if an alarm was cleared, 0 if none (or still too hot), or a
++ * negative errno.
++ */
++int rtl822x_hwmon_clear_alarm(struct phy_device *phydev)
++{
++	int alrm, raw, max, ret;
++
++	alrm = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL822X_VND2_TSALRM);
++	if (alrm < 0)
++		return alrm;
++	if (!(alrm & 3))
++		return 0;
++
++	raw = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL822X_VND2_TSRR);
++	if (raw < 0)
++		return raw;
++	max = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL822X_VND2_TSSR);
++	if (max < 0)
++		return max;
++	if (rtl822x_hwmon_get_temp(raw & 0x3ff) >= rtl822x_hwmon_get_temp(max >> 6))
++		return 0;
++
++	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL822X_VND2_TSALRM, 3);
++	if (ret < 0)
++		return ret;
++	phydev_info(phydev, "over-temperature speed limit lifted at %d C\n",
++		    rtl822x_hwmon_get_temp(raw & 0x3ff) / 1000);
++	return 1;
++}
++
+ int rtl822x_hwmon_init(struct phy_device *phydev)
+ {
+ 	struct device *hwdev, *dev = &phydev->mdio.dev;
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -4018,6 +4018,12 @@
+ 	u16 mdi = 0, ms = 0;
+ 	int ret, changed = 0;
+ 
++	/* a renegotiation after a heat event gets the full speed back */
++	ret = rtl822x_hwmon_clear_alarm(phydev);
++	if (ret < 0)
++		return ret;
++	changed |= ret;
++
+ 	switch (phydev->mdix_ctrl) {
+ 	case ETH_TP_MDI:
+ 		mdi = RTL8221B_CG_PHYCR1_MDI_FORCE | RTL8221B_CG_PHYCR1_MDI;
