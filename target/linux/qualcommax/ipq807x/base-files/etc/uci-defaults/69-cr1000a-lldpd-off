@@ -1,0 +1,23 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# lldpd ships installed but off, like every service new in the image. When
+# turned on (System -> Startup or `/etc/init.d/lldpd enable`) it talks LLDP
+# on the wired LAN ports themselves, which the switch now tells apart. Done
+# once (lldpd.config.shipped_off marks it), so a user's choice is kept.
+case "$board" in
+verizon,cr1000a)
+	[ -x /etc/init.d/lldpd ] || exit 0
+	[ -n "$(uci -q get lldpd.config.shipped_off)" ] && exit 0
+	/etc/init.d/lldpd disable
+	uci -q delete lldpd.config.interface
+	for port in lan1 lan2 lan10g moca; do
+		uci -q add_list lldpd.config.interface="$port"
+	done
+	uci -q set lldpd.config.shipped_off=1
+	uci -q commit lldpd
+	;;
+esac
+
+exit 0
