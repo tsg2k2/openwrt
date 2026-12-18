@@ -4,6 +4,9 @@
  */
 
 #ifndef __QCA_EDMA_H__
+#include <linux/bitmap.h>
+#include <linux/qca_edma_nss.h>
+
 #define __QCA_EDMA_H__
 
 #include <linux/dim.h>
@@ -101,13 +104,20 @@
 #define EDMA_REG_RXFILL_PROD_IDX(n)	(0x29004 + (0x1000 * (n)))
 #define EDMA_REG_RXFILL_CONS_IDX(n)	(0x29008 + (0x1000 * (n)))
 #define EDMA_REG_RXFILL_RING_SIZE(n)	(0x2900c + (0x1000 * (n)))
+#define EDMA_REG_RXFILL_FC_THRE(n)	(0x29014 + (0x1000 * (n)))
+#define EDMA_RXFILL_FC_XOFF		GENMASK(10, 0)
+#define EDMA_RXFILL_FC_XON		GENMASK(22, 12)
 #define EDMA_REG_RXFILL_RING_EN(n)	(0x2901c + (0x1000 * (n)))
+#define EDMA_REG_RXFILL_DISABLE(n)	(0x29020 + (0x1000 * (n)))
+#define EDMA_REG_RXFILL_DISABLE_DONE(n)	(0x29024 + (0x1000 * (n)))
 
 #define EDMA_RXFILL_PROD_IDX_MASK	0xffff
 #define EDMA_RXFILL_CONS_IDX_MASK	0xffff
 #define EDMA_RXFILL_RING_SIZE_MASK	0xffff
 #define EDMA_RXFILL_BUF_SIZE_MASK	0x3fff
 #define EDMA_RXFILL_RING_EN		0x1
+#define EDMA_RXFILL_RING_DISABLE	0x1
+#define EDMA_RXFILL_RING_DISABLE_DONE	0x1
 #define EDMA_RXFILL_INT_MASK		0x1
 
 /* RX fill ring interrupt registers */
@@ -121,6 +131,9 @@
 #define EDMA_REG_RXDESC_RING_SIZE(n)	(0x3900c + (0x1000 * (n)))
 #define EDMA_REG_RXDESC_UGT_THRE(n)	(0x39014 + (0x1000 * (n)))
 #define EDMA_REG_RXDESC_CTRL(n)		(0x39018 + (0x1000 * (n)))
+#define EDMA_REG_RXDESC_FC_THRE(n)	(0x39010 + (0x1000 * (n)))
+#define EDMA_RXDESC_FC_XOFF		GENMASK(10, 0)
+#define EDMA_RXDESC_FC_XON		GENMASK(22, 12)
 
 #define EDMA_RXDESC_PROD_IDX_MASK	0xffff
 #define EDMA_RXDESC_CONS_IDX_MASK	0xffff
@@ -585,6 +598,14 @@ struct edma_priv {
 	 * from each of the bases 0, 4 and 8.
 	 */
 	u8 rss_indir[EDMA_RSS_QUEUES];
+
+	/* Rings the NSS firmware drives (see <linux/qca_edma_nss.h>), and the
+	 * PPE queues steered to one of them. Under edma_nss_lock.
+	 */
+	struct qca_edma_nss_rings nss;
+	bool nss_reserved;
+	phys_addr_t base_pa;	/* the register block, for the NSS firmware's doorbells */
+	DECLARE_BITMAP(nss_steered, EDMA_QID2RID_DEPTH * 8);
 
 	int misc_irq;
 

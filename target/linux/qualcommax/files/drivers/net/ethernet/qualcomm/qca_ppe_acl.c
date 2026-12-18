@@ -11,6 +11,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/ipv6.h>
 #include <linux/bitops.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
@@ -32,6 +33,10 @@
 struct ppe_acl_slice {
 	u8 type;
 	bool range;
+	/* Compare the key against the frame as routing left it (the
+	 * post-DNAT address) rather than as it arrived.
+	 */
+	bool post_routing;
 	u32 key[2];
 	u32 mask[2];
 };
@@ -94,7 +99,12 @@ static const struct {
 #define PPE_ACL_EVEN_ENTRIES	0x55
 
 /* One rule's placement: which list, which of its entries, and the RULE_EXT
- * bits this rule set in that list.
+ * bits this rule set in that list. An index is the entry's number in the
+ * whole table, up to PPE_ACL_LISTS * PPE_ACL_LIST_ENTRIES - 1: held in a u8,
+ * a rule on list 32 or later was written over the entries of list - 32 while
+ * its chain bits went to its own list, which left the rules it overwrote
+ * unchained - each slice a rule of its own (silicon 2026-10-28: a client's
+ * IP-length slice from the CPU port took every frame the router sent).
  */
 struct ppe_acl_group {
 	u8 list;
@@ -102,9 +112,12 @@ struct ppe_acl_group {
 	u8 ext1;
 	u8 ext2;
 	u8 ext4;
-	u8 index[PPE_ACL_LIST_ENTRIES];
+	u16 index[PPE_ACL_LIST_ENTRIES];
 	u8 nslices;
 };
+static_assert(PPE_ACL_LISTS * PPE_ACL_LIST_ENTRIES - 1 <=
+	      (typeof(((struct ppe_acl_group *)0)->index[0]))~0,
+	      "an ACL entry index does not fit the group");
 
 static void ppe_acl_ext_write(struct qca_ppe_priv *priv,
 			      const struct ppe_acl_group *g, bool set)
@@ -237,7 +250,8 @@ static void ppe_acl_slice_write(struct qca_ppe_priv *priv, u32 index,
 	       FIELD_PREP(PPE_ACL_SRC_TYPE, PPE_ACL_SRC_PORT_BMP) |
 	       FIELD_PREP(PPE_ACL_SRC_LO, ports & 0x7);
 	w[2] = FIELD_PREP(PPE_ACL_SRC_HI, ports >> 3) |
-	       FIELD_PREP(PPE_ACL_RULE_PRI, pri);
+	       FIELD_PREP(PPE_ACL_RULE_PRI, pri) |
+	       (s->post_routing ? PPE_ACL_POST_ROUTING_EN : 0);
 	for (i = 0; i < PPE_ACL_RULE_WORDS; i++)
 		regmap_write(priv->regmap, PPE_ACL_RULE(index) + i * 4, w[i]);
 }
@@ -1355,6 +1369,8 @@ int qca_ppe_cls_flower_add(struct dsa_switch *ds, int port,
 	 * field's span less the preference. Nine bits carry it, and a
 	 * preference past that is refused rather than tied to another rule's:
 	 * the filter tc reports as offloaded has to be the one that wins.
+	 * From 509 on a filter ranks with or below a Wi-Fi client's download
+	 * steer (PPE_ACL_STEER_PRI) and does not see that client's downloads.
 	 */
 	if (cls->common.prio > FIELD_MAX(PPE_ACL_RULE_PRI)) {
 		NL_SET_ERR_MSG_MOD(extack, "filter preference is above what the classifier can order; use one below 512");
@@ -1591,6 +1607,11 @@ int qca_ppe_get_rxnfc(struct dsa_switch *ds, int port,
 	}
 }
 
+/* The rank of a Wi-Fi client's download steer (see ppe_acl_nss_dl_add_mac): one above the
+ * small-packet promotion, below a tc filter at any preference up to 508.
+ */
+#define PPE_ACL_STEER_PRI	2
+
 static void ppe_acl_small_pkt_apply(struct qca_ppe_priv *priv)
 {
 	u32 ports = GENMASK(priv->data->num_ports - 1, 0);
@@ -1612,7 +1633,8 @@ static void ppe_acl_small_pkt_apply(struct qca_ppe_priv *priv)
 	 *
 	 * Priority 1, not the floor: a tc filter at the last preference
 	 * lands on priority 0, which is the one place a rule that has to
-	 * lose to this promotion for a small frame can stand.
+	 * lose to this promotion for a small frame can stand. The Wi-Fi
+	 * download steer stands just above (PPE_ACL_STEER_PRI).
 	 */
 	for (i = 0; i < ARRAY_SIZE(ppe_small_pkt_group); i++) {
 		struct ppe_acl_group *g = &ppe_small_pkt_group[i];
@@ -1659,6 +1681,150 @@ module_param_cb(small_pkt_prio, &ppe_small_pkt_param_ops,
 		&ppe_small_pkt_prio, 0644);
 MODULE_PARM_DESC(small_pkt_prio,
 		 "Internal priority for small frames (0-7)");
+
+/* The NSS downlink steer's per-client rule: frames routed to the client's @mac that arrived
+ * on @ports go to queue @qid, whose frames EDMA hands to the NSS lane. Keyed on the MAC, not
+ * an address: a destination-address rule also caught frames the PPE did NOT route -- a new
+ * connection's handshake, ICMP -- and queued them to the lane with the router's MAC still on
+ * them, where the firmware drops them (every new IPv6 connection to a steered client failed,
+ * 2026-09-28). After routing a flow's frame carries the client's MAC (the nexthop rewrite); an
+ * unrouted one still carries the router's, so a post-routing MAC_DA rule only matches what the
+ * flow entries routed. Its action is the queue alone: redirecting to the CPU instead
+ * discards the nexthop's L2 rewrite.
+ *
+ * The engine takes the action of the highest-ranked rule a frame matches and nothing of the
+ * others, so the steer ranks PPE_ACL_STEER_PRI: above the small-packet promotion, whose
+ * priority change would otherwise take every small frame of a steered client (its upload's
+ * acks) off the lane and onto the host, and below every tc filter. A marking filter (DSCP
+ * and priority, qca-ppe-qos) that the steer outranked never reached a Wi-Fi download: 0 of
+ * 200 frames marked (silicon 2026-11-17). Now the filter wins and the frame takes the host
+ * queue, finished and under its flow's hash, where ppe_flow_xmit() hands it to the AP
+ * interface as it does a frame too long for the lane; the radio picks the access category
+ * from the new DSCP. 300 of 300 marked with the steer at this rank. Only what a filter
+ * matches leaves the lane, so a rule that marks bulk traffic costs host CPU for it.
+ */
+/* The slices of a client's steer: its MAC as the destination and, with @l3_max, an IP length
+ * no longer than that (the AP interface's MTU). A frame too long for the lane's buffers then
+ * misses the rule and takes the host queue, where the kernel does what the standards ask -
+ * fragments it, answers too-big, or drops it from a bridge - instead of the lane getting it
+ * in pieces (requirement m: the EDMA spreads a frame over as many lane buffers as it takes,
+ * and the firmware can only drop the pieces). The length is compared as a range, 0 to the
+ * bound. The engine's L3 length is the IPv4 total length but the IPv6 payload length
+ * (silicon 2026-10-13: 1540-byte IPv6 frames passed a 1500 bound), so a bounded rule is for
+ * one family - @family 4 or 6, the IPv6 bound 40 bytes lower - and a client needs one of
+ * each. An IP-length slice matches no frame that is not IP, so a bounded client needs a
+ * third rule for those, @family 0: the MAC and the engine's packet class (the UDF rule
+ * type carries it), keyed non-IP with the UDF slots unused. ARP and EAPOL are what it
+ * carries; without it a loaded station's ARP replies never reached the other station and
+ * every WiFi -> WiFi flow stalled at its first neighbour re-probe (silicon 2026-10-13). A
+ * non-IP frame longer than the lane's buffers is left to the firmware's split backstop.
+ * Returns the slice count.
+ */
+static int ppe_acl_nss_slices(struct ppe_acl_slice *s, const u8 *mac,
+			      u16 l3_max, int family, bool post_routing)
+{
+	static const u8 all[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+	memset(s, 0, 2 * sizeof(*s));
+	s[0].type = PPE_ACL_TYPE_MAC_DA;
+	s[0].post_routing = post_routing;
+	ppe_acl_mac_words(s[0].key, mac);
+	ppe_acl_mac_words(s[0].mask, all);
+	if (!l3_max)
+		return 1;
+	if (!family) {
+		s[1].type = PPE_ACL_TYPE_UDF0;
+		s[1].post_routing = post_routing;
+		s[1].mask[1] = PPE_ACL_UDF_IS_IP | PPE_ACL_UDF_IS_IPV6;
+		return 2;
+	}
+	s[1].type = PPE_ACL_TYPE_IPMISC;
+	s[1].post_routing = post_routing;
+	s[1].range = true;
+	/* Range compare: minimum in the rule (0), maximum in the mask slot. */
+	s[1].mask[0] = FIELD_PREP(PPE_ACL_L3_LEN,
+				  family == 6 ? l3_max - sizeof(struct ipv6hdr) : l3_max);
+	s[1].mask[1] = PPE_ACL_IS_IPV6;
+	s[1].key[1] = family == 6 ? PPE_ACL_IS_IPV6 : 0;
+	return 2;
+}
+
+static struct ppe_acl_group *ppe_acl_nss_group(struct qca_ppe_priv *priv,
+					       const struct ppe_acl_slice *s,
+					       int n, const u32 *act, u32 ports,
+					       u16 pri)
+{
+	struct ppe_acl_group *g;
+	int ret, i;
+
+	g = kzalloc(sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return ERR_PTR(-ENOMEM);
+
+	mutex_lock(&priv->acl_lock);
+	ret = ppe_acl_alloc(priv, s, n, g);
+	for (i = 0; !ret && i < n; i++)
+		ppe_acl_slice_write(priv, g->index[i], &s[i], act, ports, pri);
+	mutex_unlock(&priv->acl_lock);
+
+	if (ret) {
+		kfree(g);
+		return ERR_PTR(ret);
+	}
+	return g;
+}
+
+struct ppe_acl_group *ppe_acl_nss_dl_add_mac(struct qca_ppe_priv *priv,
+					     const u8 *mac, u32 ports, u8 qid,
+					     u16 l3_max, int family)
+{
+	u32 act[PPE_ACL_ACTION_WORDS] = {};
+	struct ppe_acl_slice s[2];
+	int n;
+
+	act[3] = PPE_ACL_QID_EN | FIELD_PREP(PPE_ACL_QID, qid);
+	n = ppe_acl_nss_slices(s, mac, l3_max, family, true);
+	return ppe_acl_nss_group(priv, s, n, act, ports, PPE_ACL_STEER_PRI);
+}
+
+/* Requirement (l) experiment: the same queue action for a BRIDGED frame. A frame the
+ * PPE does not route never reaches the post-routing stage, so this rule is matched at
+ * ingress: frames from @ports whose destination is @mac go to queue @qid.
+ */
+struct ppe_acl_group *ppe_acl_nss_l2_add_mac(struct qca_ppe_priv *priv,
+					     const u8 *mac, u32 ports, u8 qid,
+					     int redirect, u16 l3_max, int family)
+{
+	u32 act[PPE_ACL_ACTION_WORDS] = {};
+	struct ppe_acl_slice s[2];
+	int n;
+
+	act[3] = PPE_ACL_QID_EN | FIELD_PREP(PPE_ACL_QID, qid);
+	/* WiFi -> WiFi (experiment): a frame the NSS injected at the CPU port has no VSI to be
+	 * bridged in; 1 = the queue alone, 2 = also send it to the CPU port, 3 = also the
+	 * redirect-to-CPU forward command
+	 */
+	if (redirect == 2)
+		act[0] |= PPE_ACL_DEST_CHANGE_EN |
+			  FIELD_PREP(PPE_ACL_DEST_TYPE, PPE_ACL_DEST_PORT_BMP) |
+			  FIELD_PREP(PPE_ACL_DEST_VALUE, BIT(0));
+	else if (redirect == 3)
+		act[0] |= PPE_ACL_DEST_CHANGE_EN |
+			  FIELD_PREP(PPE_ACL_FWD_CMD, PPE_ACL_FWD_RDT_CPU);
+	/* Still above every tc filter: no marking rule is written for a bridged frame, and
+	 * one that took it off the lane would leave it with no flow for the host to send. */
+	n = ppe_acl_nss_slices(s, mac, l3_max, family, false);
+	return ppe_acl_nss_group(priv, s, n, act, ports,
+				 FIELD_MAX(PPE_ACL_RULE_PRI));
+}
+
+void ppe_acl_nss_dl_del(struct qca_ppe_priv *priv, struct ppe_acl_group *g)
+{
+	mutex_lock(&priv->acl_lock);
+	ppe_acl_free(priv, g);
+	mutex_unlock(&priv->acl_lock);
+	kfree(g);
+}
 
 void ppe_acl_init(struct qca_ppe_priv *priv)
 {

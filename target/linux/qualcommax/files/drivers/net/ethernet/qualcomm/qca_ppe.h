@@ -207,6 +207,7 @@
 #define   PPE_XGMAC_GMII_MPLS_LAYER_CK	BIT(6) /* Called GMPSLCE */
 #define   PPE_XGMAC_WATCHDOG_DISABLE	BIT(7) /* Called WD */
 #define   PPE_XGMAC_LOOPBACK		BIT(10) /* Called LM */
+#define   PPE_XGMAC_GIANT_SIZE		GENMASK(29, 16) /* Called GPSL */
 
 #define PPE_XGMAC_PACKET_FILTER(xgmac)	(PPE_MAC_XGMAC_CSR_BASE + (xgmac) * 0x4000 + 0x8)
 #define   PPE_XGMAC_PROMISCUOUS		BIT(0) /* Called PR */
@@ -442,6 +443,7 @@
 #define   PPE_ACL_SRC_LO		GENMASK(31, 29)	/* w1: ports 0-2 */
 #define   PPE_ACL_SRC_HI		GENMASK(4, 0)	/* w2: ports 3-7 */
 #define   PPE_ACL_RULE_PRI		GENMASK(13, 5)	/* w2 */
+#define   PPE_ACL_POST_ROUTING_EN	BIT(15)		/* w2 */
 #define PPE_ACL_MASK(i)			(0x0b2000 + (i) * 0x10)
 #define   PPE_ACL_MASK_WORDS		4	/* 2 implemented; same field layout
 						 * as the rule, and under RANGE_EN
@@ -657,6 +659,13 @@
 #define PPE_L3_BASE			0x200000
 
 #define PPE_L3_VP_PORT_TBL(port)	(PPE_L3_BASE + 0x1000 + (port) * 0x10)
+#define   PPE_L3_VP_WORDS		3
+/* Word 0 binds the port to an ingress L3 interface of its own. This is the HPPE
+ * layout, read off silicon (ssdk's fal_ip_port_intf_set(L3IF 2) left 0x5); the
+ * ssdk header's l3_vp_port_tbl places them at bits 31 and 30:23, which is APPE.
+ */
+#define   PPE_L3_VP_L3_IF_VALID		BIT(0)
+#define   PPE_L3_VP_L3_IF_INDEX		GENMASK(8, 1)
 #define   PPE_L3_VP_VSI_VALID		BIT(9)
 #define   PPE_L3_VP_VSI			GENMASK(14, 10)
 
@@ -1212,6 +1221,11 @@
 #define PPE_BM_PHY_START		8
 
 #define PPE_VSI_MAX			32
+/* The ingress L3 interface of the frames the NSS injects for WiFi flows: a
+ * VSI number reserved at init, so no VSI ever owns it, and bound to the CPU port
+ * alone (see ppe_flow_alloc_wifi_ingress()).
+ */
+#define PPE_WIFI_L3_IF			(PPE_VSI_MAX - 1)
 #define PPE_VSI_INVALID			U32_MAX
 #define PPE_DEFAULT_MTU			1514
 #define PPE_MAX_FRAME_SIZE		12288
@@ -1251,6 +1265,13 @@
 #define QM_VP_PORT_OFFSET		0
 #define QM_CPU_CODE_OFFSET		1024
 #define QM_SERVICE_CODE_OFFSET		2048
+
+/* A unicast queue-map entry is picked by source profile (two bits) and
+ * destination port, and a priority-map entry by the profile that entry
+ * resolved to.
+ */
+#define PPE_QM_UCAST_IDX(profile, dst)	(QM_VP_PORT_OFFSET + ((profile) << 8) + (dst))
+#define PPE_QM_UCAST_PRI_IDX(profile, pri)	((profile) * 16 + (pri))
 
 struct psch_tdm_data {
 	const struct psch_tdm_entry *entries;
@@ -1303,6 +1324,7 @@ enum ppe_flow_reject {
 	PPE_REJECT_L2,
 	PPE_REJECT_EGRESS_PORT,
 	PPE_REJECT_VP_EGRESS,
+	PPE_REJECT_HAIRPIN,
 	PPE_REJECT_NAT_BOTH,
 	PPE_REJECT_NAT_IPV6,
 	PPE_REJECT_RESOURCE,
@@ -1626,6 +1648,14 @@ struct qca_ppe_priv {
 	u16 l3_if_ref[PPE_VSI_MAX];
 	struct ppe_uplink uplink[PPE_PPPOE_SESSIONS];
 	struct ppe_pppoe_session pppoe[PPE_PPPOE_SESSIONS];
+	/* Per ingress L3 interface, how many of its flows use each MY_MAC entry:
+	 * an interface accepts only the addresses its own flows route to.
+	 */
+	u16 l3_if_mac_ref[PPE_VSI_MAX][PPE_MY_MAC_ENTRIES];
+	/* The CPU port's ingress L3 interface, held by the WiFi-ingress flows
+	 * the NSS injects there (every WiFi bridge's MAC is in its bitmap).
+	 */
+	u16 cpu_l3_if_ref;
 	u32 flow_reject[PPE_REJECT_MAX];
 	u32 flow_offloaded;
 	u32 flow_reinstalled;
@@ -1634,6 +1664,11 @@ struct qca_ppe_priv {
 	u32 flow_sparse_promoted;
 	u32 flow_sparse_demoted;
 	u32 sparse_tick;
+	/* NSS flow-set (4-way): flows armed in a way of their set other than the
+	 * hashed slot, and flows that found every way held by other flows (each
+	 * counted once) */
+	u32 fp_partner;
+	u32 fp_set_full;
 	/* Guards the VSI, translation-index and bridge-VLAN state, and the
 	 * read-modify-write an MDB update makes of an FDB entry. The switchdev
 	 * ops reach it under rtnl, the FDB and MDB work from a workqueue that
@@ -1813,6 +1848,8 @@ int ppe_port_qstats(struct qca_ppe_priv *priv, int port, u8 **names,
 int qca_ppe_setup_tc(struct dsa_switch *ds, int port, enum tc_setup_type type,
 		     void *type_data);
 int qca_ppe_devlink_sb_setup(struct dsa_switch *ds);
+u32 qca_ppe_queue_ac_set(struct qca_ppe_priv *priv, u32 queue, int dynamic,
+			 u32 weight, u32 ceiling);
 int qca_ppe_devlink_sb_pool_get(struct dsa_switch *ds, unsigned int sb_index,
 				u16 pool_index,
 				struct devlink_sb_pool_info *pool_info);
@@ -1922,6 +1959,14 @@ extern ushort ppe_small_pkt_len;
 extern ushort ppe_small_pkt_prio;
 
 void ppe_acl_init(struct qca_ppe_priv *priv);
+struct ppe_acl_group;
+struct ppe_acl_group *ppe_acl_nss_l2_add_mac(struct qca_ppe_priv *priv,
+					     const u8 *mac, u32 ports, u8 qid,
+					     int redirect, u16 l3_max, int family);
+struct ppe_acl_group *ppe_acl_nss_dl_add_mac(struct qca_ppe_priv *priv,
+					     const u8 *mac, u32 ports, u8 qid,
+					     u16 l3_max, int family);
+void ppe_acl_nss_dl_del(struct qca_ppe_priv *priv, struct ppe_acl_group *g);
 void ppe_acl_exit(struct qca_ppe_priv *priv);
 int qca_ppe_cls_flower_add(struct dsa_switch *ds, int port,
 			   struct flow_cls_offload *cls, bool ingress);
@@ -1999,5 +2044,10 @@ void ppe_vp_flow_add(struct qca_ppe_priv *priv, struct ppe_vp_flow *f);
 void ppe_vp_flow_del(struct qca_ppe_priv *priv, struct ppe_vp_flow *f);
 bool ppe_vp_rx(struct dsa_switch *ds, struct sk_buff *skb, u32 port);
 int ppe_vp_shaper_port(struct qca_ppe_priv *priv, const struct sk_buff *skb);
+
+/* The PPE's register window, for the NSS WiFi-offload probes that live in an
+ * out-of-tree module.  NULL until the driver has probed.
+ */
+struct regmap *qca_ppe_regmap_get(void);
 
 #endif

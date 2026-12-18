@@ -504,6 +504,30 @@ static void ppe_ac_uni_set(struct qca_ppe_priv *priv, u32 queue, u32 w0)
 	ppe_ac_uni_write(priv, queue, w0);
 }
 
+static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv);
+
+/* debugfs queue_ac: one unicast queue's admission entry, as the dynamic default
+ * or a forced limit (static, or a dynamic share of weight 0-7), for measuring
+ * how deep a queue must be. Returns the word written.
+ */
+u32 qca_ppe_queue_ac_set(struct qca_ppe_priv *priv, u32 queue, int dynamic,
+			 u32 weight, u32 ceiling)
+{
+	u32 w0;
+
+	if (dynamic < 0)
+		w0 = ppe_ac_uni_default(priv);
+	else
+		w0 = PPE_AC_EN | PPE_AC_FORCE_AC_EN |
+		     (dynamic ? PPE_AC_SHARED_DYNAMIC : 0) |
+		     FIELD_PREP(PPE_AC_SHARED_WEIGHT,
+				min_t(u32, weight, FIELD_MAX(PPE_AC_SHARED_WEIGHT))) |
+		     FIELD_PREP(PPE_AC_SHARED_CEILING,
+				min_t(u32, ceiling, FIELD_MAX(PPE_AC_SHARED_CEILING)));
+	ppe_ac_uni_set(priv, queue, w0);
+	return w0;
+}
+
 static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv)
 {
 	return PPE_AC_EN | PPE_AC_SHARED_DYNAMIC |
@@ -562,17 +586,17 @@ static void ppe_qm_init(struct qca_ppe_priv *priv)
 
 			if (i) {
 				regmap_write(priv->regmap,
-					     PPE_QM_UCAST_PRI_MAP(i * 16 + pri),
+					     PPE_QM_UCAST_PRI_MAP(PPE_QM_UCAST_PRI_IDX(i, pri)),
 					     FIELD_PREP(PPE_QM_PRI_CLASS, cls));
 				continue;
 			}
 
 			/* Profiles 0 and 15 both resolve to the CPU port. */
 			regmap_write(priv->regmap,
-				     PPE_QM_UCAST_PRI_MAP(pri),
+				     PPE_QM_UCAST_PRI_MAP(PPE_QM_UCAST_PRI_IDX(0, pri)),
 				     FIELD_PREP(PPE_QM_PRI_CLASS, cls));
 			regmap_write(priv->regmap,
-				     PPE_QM_UCAST_PRI_MAP(15 * 16 + pri),
+				     PPE_QM_UCAST_PRI_MAP(PPE_QM_UCAST_PRI_IDX(15, pri)),
 				     FIELD_PREP(PPE_QM_PRI_CLASS, cls));
 		}
 	}
@@ -612,11 +636,11 @@ static void ppe_qm_init(struct qca_ppe_priv *priv)
 		ppe_qm_map_set(priv, QM_CPU_CODE_OFFSET + (1 << 8) + i, 0, 0);
 
 	for (i = 0; i < PPE_NUM_PORTS; i++)
-		ppe_qm_map_set(priv, QM_VP_PORT_OFFSET + (1 << 8) + i,
+		ppe_qm_map_set(priv, PPE_QM_UCAST_IDX(1, i),
 			       port_queue_base[i], i);
 
 	for (i = PPE_NUM_PORTS; i < PPE_MAX_VPORT; i++)
-		ppe_qm_map_set(priv, QM_VP_PORT_OFFSET + (1 << 8) + i, 0, 0);
+		ppe_qm_map_set(priv, PPE_QM_UCAST_IDX(1, i), 0, 0);
 
 	for (i = 0; i < PPE_L0_UCAST_QUEUES; i++)
 		ppe_ac_uni_set(priv, i, ppe_ac_uni_default(priv));
@@ -1066,11 +1090,15 @@ struct l0_cfg {
 
 /* The CPU port's bands are four queues each, one DRR node per band: queues 0
  * to 3 at the bottom, queues 4 to 7 a strict priority above, and queues 8 to
- * 11 on the port's second L1 node, which sits above the first.
+ * 11 on the port's second L1 node, which sits above the first. Queues 12 to
+ * 15 are the NSS Wi-Fi downlink lanes' (PPE_DL_QID), in the bottom band's
+ * round robin; nothing selects them until the steer is armed.
  */
 static const struct l0_cfg l0_port0[] = {
 	{   0, 0, 0, 0, 0, 0, 0 }, {   1, 0, 0, 0, 0, 0, 0 },
 	{   2, 0, 0, 0, 0, 0, 0 }, {   3, 0, 0, 0, 0, 0, 0 },
+	{  12, 0, 0, 0, 0, 0, 0 }, {  13, 0, 0, 0, 0, 0, 0 },
+	{  14, 0, 0, 0, 0, 0, 0 }, {  15, 0, 0, 0, 0, 0, 0 },
 	{   8, 0, 1, 0, 4, 0, 4 }, {   9, 0, 1, 0, 4, 0, 4 },
 	{  10, 0, 1, 0, 4, 0, 4 }, {  11, 0, 1, 0, 4, 0, 4 },
 	{ 256, 0, 0, 0, 0, 0, 0 }, { 260, 0, 0, 0, 0, 0, 0 },
@@ -2062,6 +2090,21 @@ void ppe_pause_update(struct qca_ppe_priv *priv)
 				     priv->port_tx_pause[port] && !shaped ?
 				     PPE_BM_FC_EN : 0);
 	}
+
+	/* Frames the CPU side hands the switch - the host's own, and every Wi-Fi
+	 * uplink frame the NSS firmware forwards - enter through the EDMA's buffer
+	 * manager ports, which probe with flow control on: a queue over its limit
+	 * pauses the EDMA instead of dropping. Paused, a shaped port's standing
+	 * queue moves back past the switch into the EDMA ring, the firmware lane
+	 * and the radio, where TCP never sees a loss: measured on IPQ8074, a Wi-Fi
+	 * client uploading through a 190 Mbit/s WAN shaper waited 337 ms per round
+	 * trip with flow control on and 2.3 ms with it off, a wired one 0.1 ms
+	 * either way, at the same rate. So while anything is shaped the CPU side
+	 * drops like a switch port does.
+	 */
+	for (bm = 0; bm < PPE_BM_PHY_START; bm++)
+		regmap_write(priv->regmap, PPE_BM_FC_MODE(bm),
+			     shaped ? 0 : PPE_BM_FC_EN);
 }
 
 /* The queue manager drops a frame only on arrival, against a limit in
