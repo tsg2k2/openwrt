@@ -1,0 +1,77 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: aquantia: plain 10GBASE-R at 10 Gbps on a USXGMII host
+
+At 10 Gbps the line and the host run at one rate and USXGMII adapts
+nothing. With "aquantia,10g-host-10gbase-r" the PHY runs that rate as
+plain 10GBASE-R and keeps USXGMII for the lower rates; phylink moves the
+host lane between the two as the link rate changes.
+
+The reason to want it: in USXGMII the loopback at the system interface
+returns frames with a short gap, and a MAC that polices the gap drops
+them, so "ethtool -t" times out. In 10GBASE-R the frames come back whole
+and the test passes at 10 Gbps. Throughput and EEE are the same.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -1135,6 +1135,32 @@ static int aqr_gen1_wait_processor_inten
+ 	return 0;
+ }
+ 
++/* At 10 Gbps the line and the host run at one rate, so USXGMII has nothing
++ * to adapt. A board can ask for plain 10GBASE-R at that rate and keep
++ * USXGMII for the lower ones. The loopback at the system interface then
++ * returns frames with a full gap between them, which a MAC that polices
++ * the gap needs.
++ */
++static bool aqr_gen2_10g_is_10gbaser(struct phy_device *phydev)
++{
++	return of_property_read_bool(phydev->mdio.dev.of_node,
++				     "aquantia,10g-host-10gbase-r");
++}
++
++static int aqr_gen2_10g_as_10gbaser(struct phy_device *phydev)
++{
++	if (!aqr_gen2_10g_is_10gbaser(phydev))
++		return 0;
++
++	return phy_modify_mmd(phydev, MDIO_MMD_VEND1, VEND1_GLOBAL_CFG_10G,
++			      VEND1_GLOBAL_CFG_SERDES_MODE |
++			      VEND1_GLOBAL_CFG_RATE_ADAPT,
++			      FIELD_PREP(VEND1_GLOBAL_CFG_SERDES_MODE,
++					 VEND1_GLOBAL_CFG_SERDES_MODE_XFI) |
++			      FIELD_PREP(VEND1_GLOBAL_CFG_RATE_ADAPT,
++					 VEND1_GLOBAL_CFG_RATE_ADAPT_NONE));
++}
++
+ static int aqr_gen2_provision_usxgmii(struct phy_device *phydev)
+ {
+ 	u16 cfg[AQR_NUM_GLOBAL_CFG];
+@@ -1154,6 +1180,15 @@ static int aqr_gen2_provision_usxgmii(st
+ 		if (!val)
+ 			continue;
+ 
++		/* the 10G rate may run as plain 10GBASE-R, see below */
++		if (aqr_global_cfg_regs[i].reg == VEND1_GLOBAL_CFG_10G &&
++		    aqr_gen2_10g_is_10gbaser(phydev) &&
++		    FIELD_GET(VEND1_GLOBAL_CFG_SERDES_MODE, val) ==
++		    VEND1_GLOBAL_CFG_SERDES_MODE_XFI &&
++		    FIELD_GET(VEND1_GLOBAL_CFG_RATE_ADAPT, val) ==
++		    VEND1_GLOBAL_CFG_RATE_ADAPT_NONE)
++			continue;
++
+ 		if (FIELD_GET(VEND1_GLOBAL_CFG_SERDES_MODE, val) !=
+ 		    VEND1_GLOBAL_CFG_SERDES_MODE_XFI ||
+ 		    FIELD_GET(VEND1_GLOBAL_CFG_RATE_ADAPT, val) !=
+@@ -1225,6 +1260,10 @@ static int aqr_gen2_fill_interface_modes
+ 	if (ret)
+ 		return ret;
+ 
++	ret = aqr_gen2_10g_as_10gbaser(phydev);
++	if (ret)
++		return ret;
++
+ 	ret = aqr_gen2_read_global_syscfg(phydev);
+ 	if (ret)
+ 		return ret;

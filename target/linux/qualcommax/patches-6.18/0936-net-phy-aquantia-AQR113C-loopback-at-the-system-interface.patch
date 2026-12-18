@@ -1,0 +1,93 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: aquantia: AQR113C loopback at the system interface
+
+The PCS loopback that genphy_c45_loopback sets on the AQR113C does not
+return frames over USXGMII, so every frame test of "ethtool -t" times
+out. Loop at the system interface instead, at the rate the link runs,
+which the firmware sets up in 4.C444, and wait for it to finish.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -1514,6 +1514,71 @@
+ 	}
+ }
+ 
++/* "ethtool -t" loops at the system interface, which takes the frames back
++ * to the MAC at the rate the link runs. The PCS loopback of 3.0 does not
++ * return them over USXGMII. The firmware sets the loop up; 1E.C831 bit 15
++ * says when it is done.
++ */
++#define AQR113C_PHYXS_LOOPBACK		0xc444
++#define AQR113C_PHYXS_LOOPBACK_MODE	GENMASK(15, 11)
++#define AQR113C_PHYXS_LOOPBACK_SYS	0x01
++#define AQR113C_PHYXS_LOOPBACK_RATE	GENMASK(2, 0)
++#define AQR113C_GLOBAL_STATUS2		0xc831
++#define AQR113C_GLOBAL_STATUS2_BUSY	BIT(15)
++
++static int aqr113c_set_loopback(struct phy_device *phydev, bool enable,
++				int speed)
++{
++	u16 mode = 0, rate = 0;
++	int ret, val;
++
++	if (enable) {
++		switch (speed ?: phydev->speed) {
++		case SPEED_10000:
++			rate = 0x3;
++			break;
++		case SPEED_5000:
++			rate = 0x5;
++			break;
++		case SPEED_2500:
++			rate = 0x4;
++			break;
++		case SPEED_1000:
++			rate = 0x2;
++			break;
++		case SPEED_100:
++			rate = 0x1;
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++		mode = AQR113C_PHYXS_LOOPBACK_SYS;
++	}
++
++	ret = phy_modify_mmd(phydev, MDIO_MMD_PHYXS, AQR113C_PHYXS_LOOPBACK,
++			     AQR113C_PHYXS_LOOPBACK_MODE |
++			     AQR113C_PHYXS_LOOPBACK_RATE,
++			     FIELD_PREP(AQR113C_PHYXS_LOOPBACK_MODE, mode) |
++			     FIELD_PREP(AQR113C_PHYXS_LOOPBACK_RATE, rate));
++	if (ret < 0)
++		return ret;
++
++	/* the busy bit shows up only after a millisecond */
++	usleep_range(1000, 2000);
++	ret = read_poll_timeout(phy_read_mmd, val,
++				val < 0 || !(val & AQR113C_GLOBAL_STATUS2_BUSY),
++				10000, 2000000, false, phydev, MDIO_MMD_VEND1,
++				AQR113C_GLOBAL_STATUS2);
++	if (val < 0)
++		return val;
++	if (ret || !enable)
++		return ret;
++
++	/* and the system interface takes a moment to come back */
++	msleep(500);
++	return 0;
++}
++
+ static int aqr113c_cable_test_start(struct phy_device *phydev)
+ {
+ 	/* runs whatever the link state, dropping the link meanwhile */
+@@ -2005,7 +2070,7 @@
+ 	.get_stats      = aqr113c_get_stats,
+ 	.cable_test_start = aqr113c_cable_test_start,
+ 	.cable_test_get_status = aqr113c_cable_test_get_status,
+-	.set_loopback   = genphy_c45_loopback,
++	.set_loopback   = aqr113c_set_loopback,
+ 	.link_change_notify = aqr107_link_change_notify,
+ 	.led_brightness_set = aqr_phy_led_brightness_set,
+ 	.led_hw_is_supported = aqr_phy_led_hw_is_supported,
