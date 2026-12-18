@@ -1,0 +1,55 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phylink: report the pause a PHY advertises until it is set
+
+phylink starts with pause autonegotiation alone requested, while the
+PHY advertises symmetric and asymmetric pause, so "ethtool -a" read
+"RX off, TX off" on ports that advertised and used pause. Until pause
+is set through ethtool, report the RX and TX that the advertisement
+stands for. A PHY that does not autonegotiate has no partner to
+resolve pause with and runs without it; report that.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -2418,6 +2418,32 @@
+ 	return phylink_validate(pl, supported, state);
+ }
+ 
++/* Until pause is set through ethtool, report what the PHY advertises: the
++ * default of autoneg alone read back as "RX off, TX off" while the port
++ * advertised and used pause.  A PHY that does not autonegotiate has no
++ * partner to resolve pause with, so it runs without; report that as such.
++ */
++static void phylink_pause_from_advertising(struct phylink *pl)
++{
++	struct phylink_link_state *config = &pl->link_config;
++	bool sym = phylink_test(config->advertising, Pause);
++	bool asym = phylink_test(config->advertising, Asym_Pause);
++
++	if (config->pause != MLO_PAUSE_AN)
++		return;
++
++	if (!phylink_test(pl->supported, Autoneg)) {
++		config->pause = MLO_PAUSE_NONE;
++		return;
++	}
++
++	/* the inverse of linkmode_set_pause() */
++	if (sym)
++		config->pause |= MLO_PAUSE_RX;
++	if (sym != asym)
++		config->pause |= MLO_PAUSE_TX;
++}
++
+ static int phylink_bringup_phy(struct phylink *pl, struct phy_device *phy,
+ 			       phy_interface_t interface)
+ {
+@@ -2469,6 +2495,7 @@
+ 	pl->phy_state.rate_matching = RATE_MATCH_NONE;
+ 	linkmode_copy(pl->supported, supported);
+ 	linkmode_copy(pl->link_config.advertising, config.advertising);
++	phylink_pause_from_advertising(pl);
+ 
+ 	/* Restrict the phy advertisement according to the MAC support. */
+ 	linkmode_copy(phy->advertising, config.advertising);
