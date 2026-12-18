@@ -1,0 +1,718 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: offload: the station role, and exceptions delivered on every CPU
+
+A station vdev transmits to its AP by AST index search, and the index (arvif->ast_hash /
+ast_idx) is only set when the BSS peer is created. The vdev was published once, at
+add_interface, with both zero, and never again, so an engine using it would steer every frame to
+AST 0. Publish a station vdev from ath11k_bss_assoc, once it is up with its AP peer, and withdraw
+it at ath11k_bss_disassoc; hold the add_interface publish back for a station until then.
+
+A station receives its AP's group-addressed frames (ARP requests, IPv6 neighbour
+solicitations, DHCP broadcasts) without a REO queue for their peer and TID, so they
+reach the host on the WBM release ring as a REO "queue descriptor address zero" error.
+The stock path delivers them (ath11k_dp_rx_h_null_q_desc). Under the offload every
+WBM error buffer went back to the engine, so a station never saw a broadcast: router
+ARP for it failed once its entry aged out (silicon 2026-10-14, box2's three stations).
+An access point never hit it: a client's broadcast reaches the AP as a unicast frame.
+
+Take such a buffer for delivery instead: hand the engine a fresh replacement through
+the return ring first, then remove the errored one from the refill idr and give it to
+the stock error handler. With no replacement taken, it is re-posted as before.
+
+Every frame the engine hands the host -- traffic to or from the box itself,
+a flow's first packets, control -- was processed and delivered by the one
+exception NAPI that drained it, on one CPU: ~74k frames/s at ~70 % of cpu0.
+The router's own uplink got 0.67-0.70 Gbit/s offloaded against 1.29 natively
+(four REO rings on four CPUs), and a station box's own download 1.0-1.1 against
+1.4-1.9.
+
+The drain still takes each buffer in ring order (the provider returns a
+replacement by it). Processing and delivery -- ath11k's per-MSDU work,
+mac80211, GRO, the stack -- now run on a threaded NAPI per CPU (pinned, up to
+four), chosen by the frame's Toeplitz hash from its RX descriptor, so a flow
+stays on one CPU and in order; frames without a hash group by peer and TID.
+The NAPIs are set up in process context on a device's first exception and torn
+down with its slot. nss_exc_fanout=0 delivers on the draining CPU as before.
+
+Silicon: router-terminated 6 GHz uplink 0.67-0.70 -> 1.18-1.21 Gbit/s; box2's
+own 6 GHz download (station offload) 1.01-1.12 -> 1.48-1.52 Gbit/s.
+
+---
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -966,7 +966,11 @@ enum ath11k_nss_stat {
+ 	ATH11K_NSS_STAT_RET,			/* buffers handed back, + ATH11K_NSS_RBR_* */
+ 	ATH11K_NSS_STAT_REFUSED = ATH11K_NSS_STAT_RET + 4,	/* named another buffer */
+ 	ATH11K_NSS_STAT_STALE = ATH11K_NSS_STAT_REFUSED + 4,	/* cookie with no buffer */
+-	ATH11K_NSS_STATS = ATH11K_NSS_STAT_STALE + 4,
++	ATH11K_NSS_STAT_NULLQ = ATH11K_NSS_STAT_STALE + 4,	/* NULL-queue errors delivered */
++	ATH11K_NSS_STAT_EXC_DEFERRED,		/* exceptions handed to a fan-out NAPI untaken */
++	ATH11K_NSS_STAT_EXC_DEFER_FULL,		/* ... its queue full: taken by the drain */
++	ATH11K_NSS_STAT_EXC_DEFER_LOST,		/* ... no buffer under the cookie at the take */
++	ATH11K_NSS_STATS,
+ };
+ #endif
+ 
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -4629,6 +4629,36 @@ int ath11k_dp_rx_process_wbm_err(struct
+ 		buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
+ 
++		/*
++		 * A NULL queue descriptor is not a bad frame: the MAC had no REO queue for its
++		 * peer and TID, which is how a station receives its AP's broadcasts and
++		 * multicasts (ARP among them). The stock path delivers it; re-posted, a
++		 * station under the offload never answers an ARP request.
++		 */
++		msdu = NULL;
++		if (ath11k_nss_fastpath_active() &&
++		    err_info.err_rel_src == HAL_WBM_REL_SRC_MODULE_REO &&
++		    err_info.push_reason == HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED &&
++		    err_info.err_code == HAL_REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO &&
++		    mac_id < ab->num_radios)
++			msdu = ath11k_nss_rbr_take(ab, mac_id, buf_id,
++						   ath11k_nss_wbm_buf_pa(rx_desc));
++		if (msdu) {
++			rxcb = ATH11K_SKB_RXCB(msdu);
++			dma_unmap_single(ab->dev, rxcb->paddr,
++					 msdu->len + skb_tailroom(msdu),
++					 DMA_FROM_DEVICE);
++			ab->soc_stats.reo_error[err_info.err_code]++;
++			total_num_buffs_reaped++;	/* no replenish: the engine got a replacement */
++			budget--;
++			rxcb->err_rel_src = err_info.err_rel_src;
++			rxcb->err_code = err_info.err_code;
++			rxcb->rx_desc = (struct hal_rx_desc *)msdu->data;
++			rxcb->is_frag = false;	/* a long-lived buffer: as a fresh one */
++			__skb_queue_tail(&msdu_list[mac_id], msdu);
++			continue;
++		}
++
+ 		/* the engine is the refill producer: the buffer goes back to it (see above) */
+ 		if (ath11k_nss_fastpath_active() &&
+ 		    ath11k_nss_rbr_return(ab, mac_id, buf_id,
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -3208,6 +3208,11 @@ static void ath11k_bss_assoc(struct ieee
+ 		ath11k_warn(ar->ab, "failed to set vdev %d dtim policy: %d\n",
+ 			    arvif->vdev_id, ret);
+ 
++	/* the BSS peer and its AST index exist and the vdev is up: hand the offload engine
++	 * this station's TX context (ath11k_dp_nss_publish_vdev holds it back until now)
++	 */
++	ath11k_dp_nss_publish_vdev(ar, arvif);
++
+ 	ath11k_mac_11d_scan_stop_all(ar->ab);
+ }
+ 
+@@ -3223,6 +3228,9 @@ static void ath11k_bss_disassoc(struct i
+ 	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "vdev %i disassoc bssid %pM\n",
+ 		   arvif->vdev_id, arvif->bssid);
+ 
++	/* backstop: the station flush withdrew the context (ath11k_mac_station_remove) */
++	ath11k_dp_nss_unpublish_vdev(ar, arvif);
++
+ 	ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
+ 	if (ret)
+ 		ath11k_warn(ar->ab, "failed to down vdev %i: %d\n",
+@@ -10053,6 +10061,13 @@ static int ath11k_mac_station_remove(str
+ 		}
+ 	}
+ 
++	/*
++	 * A station vdev's TX context searches by its AP peer's AST index: withdrawn before that
++	 * peer goes (mac80211 flushes the station before the disassoc reaches
++	 * ath11k_bss_disassoc, whose withdrawal is then the backstop).
++	 */
++	if (arvif->vdev_type == WMI_VDEV_TYPE_STA)
++		ath11k_dp_nss_unpublish_vdev(ar, arvif);
+ 	ath11k_dp_peer_cleanup(ar, arvif->vdev_id, sta->addr);
+ 
+ 	ret = ath11k_peer_delete(ar, arvif->vdev_id, sta->addr);
+--- a/drivers/net/wireless/ath/ath11k/nss_offload.c
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.c
+@@ -178,6 +178,7 @@ static void ath11k_nss_device_down(int s
+ }
+ 
+ static void ath11k_nss_dlr_forget(struct ath11k_base *ab);	/* the downlink relay, below */
++static void ath11k_nss_fo_teardown(int slot);	/* the exception fan-out, below */
+ 
+ /* The device is going away (teardown, module unload): free its slot. */
+ void ath11k_dp_nss_relay_free(struct ath11k_base *ab)
+@@ -196,6 +197,7 @@ void ath11k_dp_nss_relay_free(struct ath
+ 	ath11k_nss_spares_seeded[idx] = false;	/* its spares go with the ring's idr */
+ 	/* the provider drops what it published for the slot (it is reusable via slot_get) */
+ 	ath11k_nss_device_down(idx);
++	ath11k_nss_fo_teardown(idx);	/* the provider delivers no more: drop the fan-out */
+ }
+ 
+ /*
+@@ -350,6 +352,14 @@ void ath11k_dp_nss_publish_vdev(struct a
+ 
+ 	if (slot < 0)
+ 		return;
++	/*
++	 * A station vdev transmits everything to one peer, its AP, by AST index search, and that
++	 * index is only known once the BSS peer exists (ath11k_peer_create). Before association
++	 * the vdev has no valid TX context for the engine: it is published from ath11k_bss_assoc
++	 * once it is up, and withdrawn at ath11k_bss_disassoc.
++	 */
++	if (arvif->vdev_type == WMI_VDEV_TYPE_STA && !arvif->is_up)
++		return;
+ 	ath11k_nss_vdev_info(ar, arvif, &v);
+ 	mutex_lock(&ath11k_nss_ops_lock);
+ 	ops = rcu_dereference_protected(ath11k_nss_ops, lockdep_is_held(&ath11k_nss_ops_lock));
+@@ -1108,6 +1118,10 @@ static const char * const ath11k_nss_sta
+ 	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_WBM]	= "rbr stale wbm",
+ 	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_RXDMA]	= "rbr stale rxdma",
+ 	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_SPARE]	= "rbr stale spare",
++	[ATH11K_NSS_STAT_NULLQ]				= "rbr null-queue delivered",
++	[ATH11K_NSS_STAT_EXC_DEFERRED]		= "exc deferred",
++	[ATH11K_NSS_STAT_EXC_DEFER_FULL]	= "exc defer full",
++	[ATH11K_NSS_STAT_EXC_DEFER_LOST]	= "exc defer lost",
+ };
+ 
+ /* the NSS rows of ath11k's debugfs soc_dp_stats */
+@@ -1959,70 +1973,426 @@ static struct sk_buff *ath11k_nss_take_r
+ 	return skb;
+ }
+ 
++/*
++ * ---- exception delivery, fanned out to the CPUs ----
++ * Every frame the engine hands the host (traffic to or from the box itself, a seed, control)
++ * would otherwise be processed and delivered by the one exception NAPI that drained it, on one
++ * CPU, which caps the box's own traffic well below the native driver's (four REO rings reaping
++ * on four CPUs). The drain still takes each buffer in ring order (the provider returns
++ * replacements by it); the processing and delivery -- ath11k's per-MSDU work, mac80211, GRO, the
++ * stack -- run on a threaded NAPI per CPU, picked by the frame's Toeplitz hash (the RX
++ * descriptor's msdu_start), so a flow stays on one CPU and in order. nss_exc_fanout=0: all on
++ * the draining CPU.
++ */
++#define ATH11K_NSS_FO_CPUS	4
++#define ATH11K_NSS_FO_SLOTS	4
++
++/* an excepted buffer's rx control block, from the exception entry (as the host's own REO reap sets it) */
++static void ath11k_nss_rx_cb_set(struct sk_buff *skb, int mac, bool eapol, bool reo_valid,
++				 u32 meta, u32 msdu_info0, u32 reo_info0)
++{
++	struct ath11k_skb_rxcb *rxcb = ATH11K_SKB_RXCB(skb);
++
++	if (reo_valid) {
++		/*
++		 * as the host's own REO reap sets them: without the peer_id a non-first
++		 * A-MSDU subframe (no valid addr2 in its rx_desc) finds no peer and mac80211
++		 * drops it
++		 */
++		rxcb->is_first_msdu = !!(msdu_info0 & RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU);
++		rxcb->is_last_msdu = !!(msdu_info0 & RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU);
++		rxcb->is_continuation = !!(msdu_info0 & RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
++		rxcb->peer_id = FIELD_GET(RX_MPDU_DESC_META_DATA_PEER_ID, meta);
++		rxcb->tid = FIELD_GET(HAL_REO_DEST_RING_INFO0_RX_QUEUE_NUM, reo_info0) & 0xff;
++	} else {
++		/* a control frame is a single complete MSDU/MPDU */
++		rxcb->is_first_msdu = true;
++		rxcb->is_last_msdu = true;
++		rxcb->is_continuation = false;
++	}
++	rxcb->is_frag = false;
++	rxcb->mac_id = mac;
++	rxcb->is_eapol = eapol;	/* keeps EAPOL off the 802.3 fast-rx path */
++}
++
++/*
++ * The drain hands the fan-out NAPI the exception entry, not the buffer: the take -- the idr, the
++ * provider's table, the DMA unmap (an invalidate of the whole buffer) and the read of the flow
++ * hash (a miss right after it) -- is most of the draining CPU's time per frame. The REO descriptor
++ * words the engine copies into the entry carry the MSDU's REO destination indication, the REO's
++ * own hash-routing value (per flow, spread over 16 values): the drain picks the NAPI from it and
++ * queues the entry as it is; the NAPI takes, unmaps and delivers on its own CPU. Only on the fast
++ * path (the engine is the refill producer: no native replenish to count) and for entries with REO
++ * words; a full queue falls back to the take in the drain. nss_exc_defer=0: always the take in
++ * the drain.
++ */
++#define ATH11K_NSS_FO_DQ	2048
++
++struct ath11k_nss_fo_dent {
++	u32 cookie, paddr, meta, msdu_info0, reo_info0;	/* paddr: 0 = the entry did not say */
++	bool eapol;
++};
++
++struct ath11k_nss_fo {
++	struct net_device *ndev;
++	struct napi_struct napi;
++	struct ath11k_base *ab;
++	spinlock_t lock;
++	struct sk_buff_head q[MAX_RADIOS];
++	u32 dq_head, dq_tail;		/* under lock; free-running */
++	struct ath11k_nss_fo_dent dq[ATH11K_NSS_FO_DQ];
++};
++
++static bool ath11k_nss_exc_defer = true;
++module_param_named(nss_exc_defer, ath11k_nss_exc_defer, bool, 0644);
++MODULE_PARM_DESC(nss_exc_defer, "hand exception entries to the fan-out NAPI before their buffer is taken (default on)");
++
++static bool ath11k_nss_exc_fanout = true;
++module_param_named(nss_exc_fanout, ath11k_nss_exc_fanout, bool, 0644);
++MODULE_PARM_DESC(nss_exc_fanout, "deliver the engine's exception frames on a NAPI per CPU by flow hash (default on)");
++
++static struct ath11k_nss_fo *ath11k_nss_fo[ATH11K_NSS_FO_SLOTS][ATH11K_NSS_FO_CPUS];
++static int ath11k_nss_fo_n[ATH11K_NSS_FO_SLOTS];	/* 0 = not set up: deliver locally */
++static DEFINE_MUTEX(ath11k_nss_fo_mutex);
++
++/* the queued entries' buffers: taken, unmapped and delivered here, up to budget; returns how many */
++static int ath11k_nss_fo_take(struct ath11k_nss_fo *fo, struct napi_struct *napi, int budget)
++{
++	struct sk_buff_head l[MAX_RADIOS];
++	int i, n = 0;
++
++	for (i = 0; i < MAX_RADIOS; i++)
++		__skb_queue_head_init(&l[i]);
++	while (n < budget) {
++		struct ath11k_nss_fo_dent d[32];
++		int k, got = 0, lost = 0;
++
++		spin_lock(&fo->lock);
++		while (got < (int)ARRAY_SIZE(d) && fo->dq_tail != fo->dq_head)
++			d[got++] = fo->dq[fo->dq_tail++ % ATH11K_NSS_FO_DQ];
++		spin_unlock(&fo->lock);
++		if (!got)
++			break;
++		for (k = 0; k < got; k++) {
++			struct sk_buff *skb;
++			u32 bid;
++			int mac = 0;
++
++			skb = ath11k_nss_take_rxbuf(fo->ab, d[k].cookie, d[k].paddr, &mac, &bid);
++			if (!skb) {
++				lost++;
++				continue;
++			}
++			dma_unmap_single(fo->ab->dev, ATH11K_SKB_RXCB(skb)->paddr,
++					 skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++			ath11k_nss_rx_cb_set(skb, mac, d[k].eapol, true, d[k].meta, d[k].msdu_info0,
++					     d[k].reo_info0);
++			__skb_queue_tail(&l[mac], skb);
++		}
++		if (lost)
++			atomic_add(lost, &fo->ab->nss_stats[ATH11K_NSS_STAT_EXC_DEFER_LOST]);
++		for (i = 0; i < MAX_RADIOS; i++)
++			if (!skb_queue_empty(&l[i]))
++				ath11k_dp_rx_process_received_packets(fo->ab, napi, &l[i], i);
++		n += got;
++	}
++	return n;
++}
++
++static int ath11k_nss_fo_poll(struct napi_struct *napi, int budget)
++{
++	struct ath11k_nss_fo *fo = container_of(napi, struct ath11k_nss_fo, napi);
++	struct sk_buff_head l[MAX_RADIOS];
++	int i, n;
++
++	n = ath11k_nss_fo_take(fo, napi, budget);
++	if (n >= budget)
++		return budget;			/* more may be queued: poll again */
++	for (i = 0; i < MAX_RADIOS; i++)
++		__skb_queue_head_init(&l[i]);
++	spin_lock(&fo->lock);
++	for (i = 0; i < MAX_RADIOS; i++)
++		skb_queue_splice_tail_init(&fo->q[i], &l[i]);
++	spin_unlock(&fo->lock);
++	for (i = 0; i < MAX_RADIOS; i++) {
++		int k = skb_queue_len(&l[i]);
++
++		if (!k)
++			continue;
++		n += k;
++		ath11k_dp_rx_process_received_packets(fo->ab, napi, &l[i], i);
++	}
++	if (n >= budget)
++		return budget;			/* more may be queued: poll again */
++	if (napi_complete_done(napi, n)) {
++		bool more = false;
++
++		spin_lock(&fo->lock);
++		for (i = 0; i < MAX_RADIOS; i++)
++			more |= !skb_queue_empty(&fo->q[i]);
++		more |= fo->dq_tail != fo->dq_head;
++		spin_unlock(&fo->lock);
++		if (more)
++			napi_schedule(napi);
++	}
++	return n;
++}
++
++/* process context: a NAPI thread per online CPU (up to ATH11K_NSS_FO_CPUS) for a slot's device */
++static void ath11k_nss_fo_setup(int slot, struct ath11k_base *ab)
++{
++	int cpu, n = 0, i;
++
++	for_each_online_cpu(cpu) {
++		struct ath11k_nss_fo *fo;
++
++		if (n >= ATH11K_NSS_FO_CPUS)
++			break;
++		fo = kvzalloc(sizeof(*fo), GFP_KERNEL);
++		if (!fo)
++			break;
++		fo->ndev = alloc_netdev_dummy(0);
++		if (!fo->ndev) {
++			kvfree(fo);
++			break;
++		}
++		fo->ab = ab;
++		spin_lock_init(&fo->lock);
++		for (i = 0; i < MAX_RADIOS; i++)
++			skb_queue_head_init(&fo->q[i]);
++		netif_napi_add(fo->ndev, &fo->napi, ath11k_nss_fo_poll);
++		netif_threaded_enable(fo->ndev);
++		if (fo->napi.thread)
++			set_cpus_allowed_ptr(fo->napi.thread, cpumask_of(cpu));
++		napi_enable(&fo->napi);
++		ath11k_nss_fo[slot][n++] = fo;
++	}
++	smp_wmb();			/* the NAPIs before the count that publishes them */
++	WRITE_ONCE(ath11k_nss_fo_n[slot], n);
++	ath11k_info(ab, "nss: exception delivery fanned out to %d CPU(s)\n", n);
++}
++
++static void ath11k_nss_fo_work_fn(struct work_struct *w)
++{
++	int slot;
++
++	mutex_lock(&ath11k_nss_fo_mutex);
++	for (slot = 0; slot < ATH11K_NSS_FO_SLOTS; slot++) {
++		struct ath11k_base *ab = READ_ONCE(ath11k_nss_slot_ab[slot]);
++
++		if (ab && !READ_ONCE(ath11k_nss_fo_n[slot]))
++			ath11k_nss_fo_setup(slot, ab);
++	}
++	mutex_unlock(&ath11k_nss_fo_mutex);
++}
++static DECLARE_WORK(ath11k_nss_fo_work, ath11k_nss_fo_work_fn);
++
++/* process context: the slot's device goes away; nothing enqueues for it any more */
++static void ath11k_nss_fo_teardown(int slot)
++{
++	int k, n, i;
++
++	if (slot < 0 || slot >= ATH11K_NSS_FO_SLOTS)
++		return;
++	mutex_lock(&ath11k_nss_fo_mutex);
++	n = READ_ONCE(ath11k_nss_fo_n[slot]);
++	WRITE_ONCE(ath11k_nss_fo_n[slot], 0);
++	synchronize_net();		/* a deliver that read the count has enqueued and scheduled */
++	for (k = 0; k < n; k++) {
++		struct ath11k_nss_fo *fo = ath11k_nss_fo[slot][k];
++
++		napi_disable(&fo->napi);
++		netif_napi_del(&fo->napi);
++		for (i = 0; i < MAX_RADIOS; i++)
++			skb_queue_purge(&fo->q[i]);
++		/* entries handed over and never taken: their buffers out of the idr and freed */
++		while (fo->dq_tail != fo->dq_head) {
++			struct ath11k_nss_fo_dent *d = &fo->dq[fo->dq_tail++ % ATH11K_NSS_FO_DQ];
++			struct sk_buff *skb;
++			u32 bid;
++			int mac;
++
++			local_bh_disable();
++			skb = ath11k_nss_take_rxbuf(fo->ab, d->cookie, d->paddr, &mac, &bid);
++			local_bh_enable();
++			if (skb) {
++				dma_unmap_single(fo->ab->dev, ATH11K_SKB_RXCB(skb)->paddr,
++						 skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++				dev_kfree_skb_any(skb);
++			}
++		}
++		free_netdev(fo->ndev);
++		kvfree(fo);
++		ath11k_nss_fo[slot][k] = NULL;
++	}
++	mutex_unlock(&ath11k_nss_fo_mutex);
++}
++
++/* the frame's flow hash, from its RX descriptor (0 when the layout is not one we read) */
++static u32 ath11k_nss_fo_hash(struct ath11k_base *ab, struct sk_buff *skb)
++{
++	struct hal_rx_desc *d = (struct hal_rx_desc *)skb->data;
++	struct ath11k_skb_rxcb *rxcb = ATH11K_SKB_RXCB(skb);
++	u32 h = 0;
++
++	switch (ab->hw_rev) {
++	case ATH11K_HW_IPQ8074:
++	case ATH11K_HW_IPQ6018_HW10:
++		h = __le32_to_cpu(d->u.ipq8074.msdu_start.toeplitz_hash);
++		break;
++	case ATH11K_HW_QCN9074_HW10:
++		h = __le32_to_cpu(d->u.qcn9074.msdu_start.toeplitz_hash);
++		break;
++	default:
++		break;
++	}
++	/* no hash (a non-IP frame, a layout we do not read): keep the peer's frames together */
++	return h ? h : (u32)rxcb->peer_id * 31u + rxcb->tid;
++}
++
++/* the fan-out NAPI an entry's REO destination indication maps to; -1: it names no pdev */
++static int ath11k_nss_fo_target(struct ath11k_base *ab, int fon, const struct ath11k_nss_rx_entry *e)
++{
++	u32 buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, e->cookie);
++	u32 mac = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, e->cookie);
++	u32 ind = FIELD_GET(RX_MSDU_DESC_INFO0_REO_DEST_IND, e->msdu_info0);
++
++	if (!buf_id || mac >= (u32)ab->num_radios || !ab->pdevs[mac].ar)
++		return -1;
++	return (int)(((ind * 2654435761u) >> 16) % (u32)fon);	/* the 16 values, mixed over the NAPIs */
++}
++
++/*
++ * The batch's entries with REO words to the slot's fan-out NAPIs, untaken: one pass per NAPI
++ * under its lock, appending its share in batch order (a flow maps to one NAPI, so it stays in
++ * order). An entry a full queue refuses, or one naming no pdev, is left for the take (its mac
++ * stays -1). Returns how many were handed over; *kick names the NAPIs to schedule.
++ */
++static int ath11k_nss_fo_defer(struct ath11k_base *ab, int slot, int fon,
++			       struct ath11k_nss_rx_entry *e, int n, unsigned long *kick)
++{
++	int c, k, ndef = 0;
++
++	for (c = 0; c < fon; c++) {
++		struct ath11k_nss_fo *fo = ath11k_nss_fo[slot][c];
++		bool any = false;
++
++		spin_lock(&fo->lock);
++		for (k = 0; k < n; k++) {
++			struct ath11k_nss_fo_dent *d;
++
++			if (!e[k].reo_valid || ath11k_nss_fo_target(ab, fon, &e[k]) != c ||
++			    fo->dq_head - fo->dq_tail >= ATH11K_NSS_FO_DQ)
++				continue;
++			d = &fo->dq[fo->dq_head++ % ATH11K_NSS_FO_DQ];
++			d->cookie = e[k].cookie;
++			d->paddr = e[k].paddr_valid ? e[k].paddr : 0u;
++			d->meta = e[k].meta;
++			d->msdu_info0 = e[k].msdu_info0;
++			d->reo_info0 = e[k].reo_info0;
++			d->eapol = e[k].eapol;
++			/* the drain returns a replacement for this pdev */
++			e[k].mac = (s8)FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, e[k].cookie);
++			e[k].buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, e[k].cookie);
++			ndef++;
++			any = true;
++		}
++		spin_unlock(&fo->lock);
++		if (any)
++			*kick |= BIT(c);
++	}
++	return ndef;
++}
++
+ int ath11k_nss_rx_deliver(int slot, struct napi_struct *napi, struct ath11k_nss_rx_entry *e,
+ 			  int n, bool replenish)
+ {
+ 	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
+ 	struct sk_buff_head ml[MAX_RADIOS];
+ 	int nrep[MAX_RADIOS] = {0};
+-	int i, k, found = 0;
++	int i, k, found = 0, fon, ndef = 0, nfull = 0;
++	unsigned long dkick = 0;
++	bool defer;
+ 
+ 	if (!ab)
+ 		return 0;
+ 	for (i = 0; i < MAX_RADIOS; i++)
+ 		__skb_queue_head_init(&ml[i]);
++	fon = (slot >= 0 && slot < ATH11K_NSS_FO_SLOTS && READ_ONCE(ath11k_nss_exc_fanout)) ?
++	      READ_ONCE(ath11k_nss_fo_n[slot]) : 0;
++	defer = fon && !replenish && READ_ONCE(ath11k_nss_exc_defer);
++	for (k = 0; k < n; k++)
++		e[k].mac = -1;
++	if (defer) {
++		smp_rmb();	/* the count before the NAPIs it publishes */
++		ndef = ath11k_nss_fo_defer(ab, slot, fon, e, n, &dkick);
++		found += ndef;
++	}
+ 	for (k = 0; k < n; k++) {
+-		struct ath11k_skb_rxcb *rxcb;
+ 		struct sk_buff *skb;
+ 		int mac = 0;
+ 
+-		e[k].mac = -1;
++		if (e[k].mac >= 0)
++			continue;	/* handed over untaken */
++		if (defer && e[k].reo_valid)
++			nfull++;
+ 		skb = ath11k_nss_take_rxbuf(ab, e[k].cookie, e[k].paddr_valid ? e[k].paddr : 0u,
+ 					    &mac, &e[k].buf_id);
+ 		if (!skb)
+ 			continue;
+-		rxcb = ATH11K_SKB_RXCB(skb);
+-		dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
++		dma_unmap_single(ab->dev, ATH11K_SKB_RXCB(skb)->paddr, skb->len + skb_tailroom(skb),
+ 				 DMA_FROM_DEVICE);
+-		if (e[k].reo_valid) {
+-			/*
+-			 * as the host's own REO reap sets them: without the peer_id a non-first
+-			 * A-MSDU subframe (no valid addr2 in its rx_desc) finds no peer and mac80211
+-			 * drops it
+-			 */
+-			rxcb->is_first_msdu = !!(e[k].msdu_info0 &
+-						 RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU);
+-			rxcb->is_last_msdu = !!(e[k].msdu_info0 &
+-						RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU);
+-			rxcb->is_continuation = !!(e[k].msdu_info0 &
+-						   RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
+-			rxcb->peer_id = FIELD_GET(RX_MPDU_DESC_META_DATA_PEER_ID, e[k].meta);
+-			rxcb->tid = FIELD_GET(HAL_REO_DEST_RING_INFO0_RX_QUEUE_NUM,
+-					      e[k].reo_info0) & 0xff;
+-		} else {
+-			/* a control frame is a single complete MSDU/MPDU */
+-			rxcb->is_first_msdu = true;
+-			rxcb->is_last_msdu = true;
+-			rxcb->is_continuation = false;
+-		}
+-		rxcb->is_frag = false;
+-		rxcb->mac_id = mac;
+-		rxcb->is_eapol = e[k].eapol;	/* keeps EAPOL off the 802.3 fast-rx path */
++		ath11k_nss_rx_cb_set(skb, mac, e[k].eapol, e[k].reo_valid, e[k].meta,
++				     e[k].msdu_info0, e[k].reo_info0);
+ 		__skb_queue_tail(&ml[mac], skb);
+ 		nrep[mac]++;
+ 		found++;
+ 		e[k].mac = (s8)mac;
+ 	}
++	if (ndef)
++		atomic_add(ndef, &ab->nss_stats[ATH11K_NSS_STAT_EXC_DEFERRED]);
++	if (nfull)
++		atomic_add(nfull, &ab->nss_stats[ATH11K_NSS_STAT_EXC_DEFER_FULL]);
++	for (k = 0; k < fon; k++)
++		if (dkick & BIT(k))
++			napi_schedule(&ath11k_nss_fo[slot][k]->napi);
+ 	/*
+ 	 * deliver, then refill: natively unless the firmware is the refill producer (the provider
+-	 * then returns a replacement into each consumed slot)
++	 * then returns a replacement into each consumed slot). Delivery runs on the CPU the frame's
++	 * flow hashes to, once the slot's fan-out NAPIs exist (set up in process context).
+ 	 */
++	if (!fon && slot >= 0 && slot < ATH11K_NSS_FO_SLOTS && READ_ONCE(ath11k_nss_exc_fanout) &&
++	    found)
++		schedule_work(&ath11k_nss_fo_work);	/* sets the slot's NAPIs up, once */
+ 	for (i = 0; i < ab->num_radios; i++) {
+ 		struct ath11k *ar = ab->pdevs[i].ar;
+ 
+ 		if (!nrep[i] || !ar)
+ 			continue;
+-		ath11k_dp_rx_process_received_packets(ab, napi, &ml[i], i);
++		if (fon) {
++			struct sk_buff_head bl[ATH11K_NSS_FO_CPUS];
++			struct sk_buff *skb;
++			int c;
++
++			smp_rmb();	/* the count before the NAPIs it publishes */
++			/* bucketed per NAPI first: one lock acquisition each, a flow's order kept */
++			for (c = 0; c < fon; c++)
++				__skb_queue_head_init(&bl[c]);
++			while ((skb = __skb_dequeue(&ml[i])))
++				__skb_queue_tail(&bl[ath11k_nss_fo_hash(ab, skb) % (u32)fon], skb);
++			for (c = 0; c < fon; c++) {
++				struct ath11k_nss_fo *fo = ath11k_nss_fo[slot][c];
++
++				if (skb_queue_empty(&bl[c]))
++					continue;
++				spin_lock(&fo->lock);
++				skb_queue_splice_tail_init(&bl[c], &fo->q[i]);
++				spin_unlock(&fo->lock);
++				napi_schedule(&fo->napi);
++			}
++		} else {
++			ath11k_dp_rx_process_received_packets(ab, napi, &ml[i], i);
++		}
+ 		if (replenish)
+ 			ath11k_dp_rxbufs_replenish(ab, i, &ar->dp.rx_refill_buf_ring, nrep[i],
+ 						   ab->hw_params.hal_params->rx_buf_rbm);
+@@ -2197,6 +2567,63 @@ bool ath11k_nss_rbr_return(struct ath11k
+ }
+ 
+ /*
++ * Take an RX-error buffer out of the engine's pool to deliver it, as the stock path does for the
++ * errors it does not drop: a replacement goes to the engine through the return ring first, and
++ * only once that is taken does this buffer leave the refill idr. The engine re-posts by cookie,
++ * so the replacement carries a cookie of its own and the taken one is never posted again.
++ * Returns the skb, still mapped (the caller unmaps it), or NULL: nothing was taken and the
++ * caller hands the buffer back as before.
++ */
++struct sk_buff *ath11k_nss_rbr_take(struct ath11k_base *ab, int mac_id, u32 buf_id,
++				    dma_addr_t want)
++{
++	const struct ath11k_nss_ops *ops;
++	struct dp_rxdma_ring *rr;
++	struct sk_buff *skb;
++	u32 nb, info0, info1;
++	bool taken = false;
++	int slot = ath11k_nss_slot_of(ab);
++
++	if (!ath11k_nss_dev_offloaded(ab) || slot < 0 || mac_id < 0 ||
++	    mac_id >= ab->num_radios || !ab->pdevs[mac_id].ar || !want)
++		return NULL;
++	rr = &ab->pdevs[mac_id].ar->dp.rx_refill_buf_ring;
++
++	spin_lock_bh(&rr->idr_lock);
++	skb = idr_find(&rr->bufs_idr, buf_id);
++	if (skb && ATH11K_SKB_RXCB(skb)->paddr != want)
++		skb = NULL;
++	spin_unlock_bh(&rr->idr_lock);
++	if (!skb)
++		return NULL;
++
++	if (ath11k_nss_rx_alloc(slot, mac_id, &nb, &info0, &info1))
++		return NULL;
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops)
++		taken = ops->rx_return(ath11k_nss_priv, slot, mac_id, nb, info0, info1);
++	rcu_read_unlock();
++	if (!taken) {
++		ath11k_nss_rx_reclaim(slot, info0, info1);
++		return NULL;
++	}
++
++	/* NAPI context, the only consumer of this error ring: the buffer is still there */
++	spin_lock_bh(&rr->idr_lock);
++	if (idr_find(&rr->bufs_idr, buf_id) == skb)
++		idr_remove(&rr->bufs_idr, buf_id);
++	else
++		skb = NULL;
++	spin_unlock_bh(&rr->idr_lock);
++	if (!skb)
++		return NULL;
++	ath11k_nss_buftab_clr_ex(ab, mac_id, buf_id, true);
++	atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_NULLQ]);
++	return skb;
++}
++
++/*
+  * The provider's engine is held for good -- stopped, its image gone, every buffer it held reclaimed
+  * -- so the offload's per-boot state goes back to what it was before the first grant, and a fresh
+  * image can be armed and granted again. The radios are the host's already (the provider quiesced
+--- a/drivers/net/wireless/ath/ath11k/nss_offload.h
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.h
+@@ -137,6 +137,8 @@ void ath11k_nss_clr_batch_flush(struct a
+ /* RX-error buffer return to the engine's pool */
+ bool ath11k_nss_rbr_return(struct ath11k_base *ab, int mac_id, u32 buf_id,
+ 			   dma_addr_t want, int path);
++struct sk_buff *ath11k_nss_rbr_take(struct ath11k_base *ab, int mac_id, u32 buf_id,
++				    dma_addr_t want);
+ 
+ #else /* !CPTCFG_ATH11K_NSS_OFFLOAD */
+ 
+@@ -178,6 +180,8 @@ static inline void ath11k_nss_clr_batch_
+ 					      struct ath11k_nss_clr_batch *b) { }
+ static inline bool ath11k_nss_rbr_return(struct ath11k_base *ab, int mac_id, u32 buf_id,
+ 					 dma_addr_t want, int path) { return false; }
++static inline struct sk_buff *ath11k_nss_rbr_take(struct ath11k_base *ab, int mac_id,
++						  u32 buf_id, dma_addr_t want) { return NULL; }
+ 
+ #endif /* CPTCFG_ATH11K_NSS_OFFLOAD */
+ #endif
