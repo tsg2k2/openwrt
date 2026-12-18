@@ -1,0 +1,51 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: RTL8221B-CG advertises 2.5G EEE
+
+The PHY comes out of reset advertising EEE at 100 and 1000 Mbit/s only,
+and phylib takes its EEE advertisement from the PHY at probe, so EEE
+stayed inactive on every 2.5G link although both ends support it.
+Advertise 2.5G EEE too whenever the PHY advertises EEE.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -4100,6 +4100,29 @@
+ 	return 0;
+ }
+ 
++/* The PHY comes out of reset advertising EEE at 100M and 1000M only, and
++ * phy_probe() takes the EEE advertisement from the PHY right after this,
++ * so 2.5G EEE stayed off although both ends of a 2.5G link support it.
++ * Add 2.5G whenever the PHY advertises EEE at all.
++ */
++static int rtl8221b_cg_get_features(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = rtl822x_get_features(phydev);
++	if (ret)
++		return ret;
++
++	ret = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_ADV);
++	if (ret < 0)
++		return ret;
++	if (!(ret & (MDIO_EEE_100TX | MDIO_EEE_1000T)))
++		return 0;
++
++	return phy_set_bits_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_ADV2,
++				MDIO_EEE_2_5GT);
++}
++
+ static int rtl8221b_cg_config_init(struct phy_device *phydev)
+ {
+ 	/* config_init runs again after a reset: keep a forced setting */
+@@ -4384,7 +4407,7 @@
+ 		.flags		= PHY_POLL_CABLE_TEST,
+ 		.soft_reset	= genphy_soft_reset,
+ 		.probe		= rtl822x_probe,
+-		.get_features	= rtl822x_get_features,
++		.get_features	= rtl8221b_cg_get_features,
+ 		.config_aneg	= rtl8221b_cg_config_aneg,
+ 		.config_init	= rtl8221b_cg_config_init,
+ 		.inband_caps	= rtl822x_inband_caps,

@@ -1,0 +1,38 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: refuse an RTL8221B whose vendor registers are wedged
+
+Over Clause 22 a read of VEND1 register 2 leaves the RTL8221B-CG's VEND1
+window answering 0xdead, with writes landing on BMCR, until the PHY
+loses power; a software reset does not clear it.  rtl822xb_config_init()
+would then write the SerDes option through that window and scramble the
+standard registers.  Check the option register first and refuse the PHY
+with a message naming the cure instead.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -2042,7 +2042,22 @@
+ 
+ static int rtl822xb_config_init(struct phy_device *phydev)
+ {
+-	return rtl822x_set_serdes_option_mode(phydev, false);
++	int ret;
++
++	/* Over Clause 22 one read of VEND1 register 2 leaves this PHY's VEND1
++	 * window answering 0xdead, with writes landing on BMCR, until its power
++	 * is cut.  Writing the SerDes option through it would scramble the
++	 * standard registers, so refuse the PHY instead.
++	 */
++	ret = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL822X_VND1_SERDES_OPTION);
++	if (ret < 0)
++		return ret;
++	if (ret == 0xdead) {
++		phydev_err(phydev, "vendor registers unreachable, power-cycle to recover\n");
++		return -EIO;
++	}
++
++	return rtl822x_set_serdes_option_mode(phydev, false);
+ }
+ 
+ static int rtl822x_config_inband(struct phy_device *phydev, unsigned int modes)
