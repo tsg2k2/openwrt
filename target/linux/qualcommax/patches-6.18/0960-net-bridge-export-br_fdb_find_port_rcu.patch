@@ -1,0 +1,61 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: bridge: export br_fdb_find_port_rcu() for RCU-side callers
+
+br_fdb_find_port() asserts RTNL. The qca_ppe flow-offload driver resolves the
+egress bridge port of a bridged WiFi flow from the nf_flow_table work handler,
+which holds rcu_read_lock() and not RTNL (a trace at every steer install).
+Add the same lookup for RCU-side callers.
+
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -260,6 +260,38 @@
+ }
+ EXPORT_SYMBOL_GPL(br_fdb_find_port);
+ 
++/**
++ * br_fdb_find_port_rcu - the bridge port a MAC was learned on, RCU-safe
++ * @br_dev: the bridge master
++ * @addr: the MAC address
++ * @vid: the VLAN id (0 = untagged)
++ *
++ * Like br_fdb_find_port() but for callers that hold rcu_read_lock() and NOT
++ * RTNL (a workqueue flow-offload driver resolving the egress port of a bridged
++ * flow). The returned netdev is valid for the RCU read side only.
++ */
++struct net_device *br_fdb_find_port_rcu(const struct net_device *br_dev,
++					const unsigned char *addr,
++					__u16 vid)
++{
++	const struct net_bridge_port *dst;
++	struct net_bridge_fdb_entry *f;
++	struct net_bridge *br;
++
++	WARN_ON_ONCE(!rcu_read_lock_held());
++
++	if (!netif_is_bridge_master(br_dev))
++		return NULL;
++
++	br = netdev_priv(br_dev);
++	f = br_fdb_find_rcu(br, addr, vid);
++	if (!f)
++		return NULL;
++	dst = READ_ONCE(f->dst);
++	return dst ? dst->dev : NULL;
++}
++EXPORT_SYMBOL_GPL(br_fdb_find_port_rcu);
++
+ struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,
+ 					     const unsigned char *addr,
+ 					     __u16 vid)
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -177,6 +177,9 @@
+ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
+ 				    const unsigned char *addr,
+ 				    __u16 vid);
++struct net_device *br_fdb_find_port_rcu(const struct net_device *br_dev,
++					const unsigned char *addr,
++					__u16 vid);
+ void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
+ bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
+ u8 br_port_get_stp_state(const struct net_device *dev);
