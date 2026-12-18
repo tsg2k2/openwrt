@@ -1,0 +1,297 @@
+rtl83xx: bridge VLANs under the inline and the 802.1Q tagger
+
+  - A VLAN-unaware bridge installs FDB and MDB entries with VID 0, but the
+    lookup searches the VLAN the frame classified into: VLAN 1 under the
+    inline tagger, the tag_8021q bridge or standalone VID under the 802.1Q
+    tagger. Entries in the wrong VLAN turned every to-CPU frame into
+    unknown unicast, flooded to all bridge ports and paced to about
+    937 Mbit/s. The bridge number comes from a member port, as the DSA core
+    zeroes it for switches without fdb_isolation.
+  - On a VLAN-filtering bridge under the 802.1Q tagger the CPU port is a
+    tagged member, user ports egress as the bridge asks, and a user port
+    classifies untagged frames by the bridge's PVID; a VLAN-unaware bridge
+    keeps the tag_8021q PVID and the all-untagged rule.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index d26b202..727c580 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -488,13 +488,8 @@ static int otto_dsa_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
+ 	 * payload underneath, like a VLAN-unaware switch.
+ 	 */
+ 	if ((flags & BRIDGE_VLAN_INFO_PVID) && port != priv->r->cpu_port) {
+-		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_INNER, vid);
+-		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, vid);
+-		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_INNER,
+-						PBVLAN_MODE_ALL_PKT);
+-		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_OUTER,
+-						PBVLAN_MODE_ALL_PKT);
+-		priv->ports[port].pvid = vid;
++		priv->ports[port].pvid_8021q = vid;
++		rtldsa_commit_pvid(ds, port);	/* not while the bridge filters VLANs */
+ 	}
+ 
+ 	mutex_unlock(&priv->reg_mutex);
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index 5f2ba88..e7d3665 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -171,6 +171,8 @@ struct otto_dsa_port {
+ 	unsigned long cached_flags;
+ 	u64 pm;
+ 	u16 pvid;
++	u16 pvid_8021q;		/* tag_8021q PVID: a VLAN-unaware bridge or standalone */
++	u16 pvid_bridge;	/* the bridge's PVID: a VLAN-filtering bridge */
+ 	bool eee_enabled;
+ 	bool eee_tx_lpi;
+ 	bool has_pcs;
+diff --git a/dsa/otto_fdb.c b/dsa/otto_fdb.c
+index 5a94a3d..1f3b3e4 100644
+--- a/dsa/otto_fdb.c
++++ b/dsa/otto_fdb.c
+@@ -2,6 +2,7 @@
+ 
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
++#include <linux/dsa/8021q.h>
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+ #include <linux/hash.h>
+@@ -324,6 +325,48 @@ static void otto_fdb_uc_entry_setup(struct otto_l2_entry *e, int port,
+ 	u64_to_ether_addr(mac, e->mac);
+ }
+ 
++/* A VLAN-unaware bridge installs its switchdev FDB/MDB entries with VID 0,
++ * but the lookup engine searches the VLAN the packet actually classified
++ * into.  Under the OTTO tagger the SPI-mode bring-up classifies all untagged
++ * traffic into VLAN 1 (learned entries carry rvid 1).  Under the 802.1Q
++ * tagger ingress traffic classifies into the tag_8021q PVID instead: the
++ * bridge VID for bridged ports, the standalone VID for unbridged ports.
++ * Remap VID 0 accordingly so the entries land in the VLAN that is searched;
++ * a stale mapping leaves every to-CPU lookup as a miss, and the resulting
++ * unknown-unicast flood is replicated to all bridge ports and paced far
++ * below the port speed. */
++u16 otto_fdb_bridge_vid(struct otto_dsa_priv *priv, const struct dsa_db *db, u16 vid)
++{
++	if (vid)
++		return vid;
++
++	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q) {
++		switch (db->type) {
++		case DSA_DB_BRIDGE: {
++			struct dsa_port *dp;
++
++			/* The DSA core zeroes db->bridge.num unless the
++			 * driver declares fdb_isolation; recover the bridge
++			 * number from a member port instead.
++			 */
++			dsa_switch_for_each_user_port(dp, priv->ds) {
++				if (dsa_port_bridge_dev_get(dp) != db->bridge.dev)
++					continue;
++				return dsa_tag_8021q_bridge_vid(
++					dsa_port_bridge_num_get(dp));
++			}
++			break;
++		}
++		case DSA_DB_PORT:
++			return dsa_tag_8021q_standalone_vid(db->dp);
++		default:
++			break;
++		}
++	}
++
++	return 1;
++}
++
+ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ 		      const unsigned char *addr, u16 vid,
+ 		      const struct dsa_db db)
+@@ -333,9 +376,11 @@ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ 	struct otto_l2_hold *h;
+ 	struct otto_l2_entry e;
+ 	int idx;
+-	u64 seed = priv->r->l2_hash_seed(mac, vid);
++	u64 seed = priv->r->l2_hash_seed(mac, otto_fdb_bridge_vid(priv, &db, vid));
+ 	int lag_group = otto_lag_find_group_from_port(priv, port);
+ 
++	vid = otto_fdb_bridge_vid(priv, &db, vid);
++
+ 	if (lag_group >= 0 && priv->r->prepare_lag_fdb) {
+ 		priv->r->prepare_lag_fdb(&e, lag_group);
+ 	} else {
+@@ -372,7 +417,7 @@ int otto_fdb_port_del(struct dsa_switch *ds, int port,
+ 	struct otto_l2_hold *h;
+ 	struct otto_l2_entry e;
+ 	int idx;
+-	u64 seed = priv->r->l2_hash_seed(mac, vid);
++	u64 seed = priv->r->l2_hash_seed(mac, otto_fdb_bridge_vid(priv, &db, vid));
+ 	int lag_group = otto_lag_find_group_from_port(priv, port);
+ 
+ 	if (lag_group >= 0 && priv->r->prepare_lag_fdb)
+@@ -568,7 +613,7 @@ int otto_fdb_port_mdb_add(struct dsa_switch *ds, int port,
+ 	u64 mac = ether_addr_to_u64(mdb->addr);
+ 	struct otto_l2_entry e;
+ 	int idx;
+-	int vid = mdb->vid;
++	int vid = otto_fdb_bridge_vid(priv, &db, mdb->vid);
+ 	u64 seed = priv->r->l2_hash_seed(mac, vid);
+ 	int mc_group;
+ 
+@@ -615,7 +660,7 @@ int otto_fdb_port_mdb_del(struct dsa_switch *ds, int port,
+ 	u64 mac = ether_addr_to_u64(mdb->addr);
+ 	struct otto_l2_entry e;
+ 	int idx;
+-	int vid = mdb->vid;
++	int vid = otto_fdb_bridge_vid(priv, &db, mdb->vid);
+ 	u64 seed = priv->r->l2_hash_seed(mac, vid);
+ 	u64 portmask;
+ 
+diff --git a/dsa/otto_fdb.h b/dsa/otto_fdb.h
+index 62836a3..566df39 100644
+--- a/dsa/otto_fdb.h
++++ b/dsa/otto_fdb.h
+@@ -7,6 +7,8 @@
+ struct otto_dsa_priv;
+ struct otto_l3_nexthop;
+ 
++u16 otto_fdb_bridge_vid(struct otto_dsa_priv *priv, const struct dsa_db *db, u16 vid);
++
+ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ 		      const unsigned char *addr, u16 vid,
+ 		      const struct dsa_db db);
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index 99de744..37270c4 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -157,6 +157,31 @@ static void otto_vlan_port_pvid_set(struct otto_dsa_priv *priv,
+ 	otto_vlan_port_untagged_set(priv, port);
+ }
+ 
++/* ★ tag_8021q and VLAN-filtering bridges (like sja1105): a user port's PVID is the
++ * tag_8021q one while its bridge is VLAN-unaware (classify EVERY frame into it, a user
++ * tag riding as payload) and the bridge's own PVID while the bridge filters VLANs
++ * (classify untagged and priority-tagged frames only; a tagged frame keeps its VLAN).
++ * Keeping the tag_8021q PVID under a filtering bridge learned every host in the
++ * tag_8021q bridge VLAN, where nothing addressed in the bridge VLAN finds it (flooded).
++ * Caller holds reg_mutex. */
++void rtldsa_commit_pvid(struct dsa_switch *ds, int port)
++{
++	struct otto_dsa_priv *priv = ds->priv;
++	struct otto_dsa_port *p = &priv->ports[port];
++
++	if (priv->tag_proto != DSA_TAG_PROTO_RTL_OTTO_8021Q || port == priv->r->cpu_port)
++		return;
++	if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port)) && p->pvid_bridge) {
++		otto_vlan_port_pvid_set(priv, port, p->pvid_bridge);
++	} else if (p->pvid_8021q) {
++		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_INNER, p->pvid_8021q);
++		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, p->pvid_8021q);
++		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_INNER, PBVLAN_MODE_ALL_PKT);
++		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_OUTER, PBVLAN_MODE_ALL_PKT);
++		p->pvid = p->pvid_8021q;
++	}
++}
++
+ /* Initialize all VLANS */
+ void otto_vlan_setup(struct otto_dsa_priv *priv)
+ {
+@@ -1021,6 +1046,8 @@ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
+ 	priv->ports[port].vlan_filtering = vlan_filtering;
+ 	otto_vlan_port_untagged_set(priv, port);
+ 
++	rtldsa_commit_pvid(ds, port);
++
+ 	/* Do we need to do something to the CPU-Port, too? */
+ 	mutex_unlock(&priv->reg_mutex);
+ 
+@@ -1083,14 +1110,17 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 	 * of now no such logic is in place. So for the CPU port keep the fixed
+ 	 * PVID=0 from initial setup in place and ignore all subsequent settings.
+ 	 */
+-	if (vlan->flags & BRIDGE_VLAN_INFO_PVID) {
+-		/* The bridge replays its default_pvid VLAN on every join even
+-		 * when VLAN-unaware; do not let it steal the port's tag_8021q
+-		 * PVID while the 802.1Q tagger is active.
+-		 */
+-		if (!(vid_is_dsa_8021q(priv->ports[port].pvid) &&
+-		      !vid_is_dsa_8021q(vlan->vid)))
+-			otto_vlan_port_pvid_set(priv, port, vlan->vid);
++	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q && port != priv->r->cpu_port) {
++		/* Remembered, and applied only while the bridge filters VLANs: the
++		 * bridge replays its default_pvid VLAN on every join even when
++		 * VLAN-unaware, and that must not steal the tag_8021q PVID. */
++		if (vlan->flags & BRIDGE_VLAN_INFO_PVID)
++			priv->ports[port].pvid_bridge = vlan->vid;
++		else if (priv->ports[port].pvid_bridge == vlan->vid)
++			priv->ports[port].pvid_bridge = 0;
++		rtldsa_commit_pvid(ds, port);
++	} else if (vlan->flags & BRIDGE_VLAN_INFO_PVID) {
++		otto_vlan_port_pvid_set(priv, port, vlan->vid);
+ 	} else if (priv->ports[port].pvid == vlan->vid)
+ 		otto_vlan_port_pvid_set(priv, port, 0);
+ 
+@@ -1111,11 +1141,29 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 	info.member_ports |= BIT_ULL(port);
+ 	if (port != priv->r->cpu_port)
+ 		info.member_ports |= BIT_ULL(priv->r->cpu_port);
+-	/* External-SPI mode: the CPU port is a plain Ethernet link with no
+-	 * CPU-tag mechanism, so every member port must egress untagged or the
+-	 * attached device receives 802.1Q-tagged frames it never asked for.
+-	 */
+-	info.untagged_ports = info.member_ports;
++	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q &&
++	    dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
++		/* A VLAN-filtering bridge under the 802.1Q tagger: the conduit link
++		 * carries 802.1Q, so the CPU port is a TAGGED member (the host tells
++		 * the bridge VLANs apart by it) and a user port egresses the way the
++		 * bridge asked. Forcing every member untagged dropped the tag of a
++		 * tagged VLAN on the way out (lan1:t delivered untagged) and on the
++		 * way to the CPU, where the tagger cannot tell the VLAN any more.
++		 */
++		info.untagged_ports &= ~BIT_ULL(priv->r->cpu_port);
++		if (port != priv->r->cpu_port) {
++			if (vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED)
++				info.untagged_ports |= BIT_ULL(port);
++			else
++				info.untagged_ports &= ~BIT_ULL(port);
++		}
++	} else {
++		/* External-SPI mode: the CPU port is a plain Ethernet link with no
++		 * CPU-tag mechanism, so every member port must egress untagged or the
++		 * attached device receives 802.1Q-tagged frames it never asked for.
++		 */
++		info.untagged_ports = info.member_ports;
++	}
+ 
+ 	priv->r->vlan_set_untagged(vlan->vid, info.untagged_ports);
+ 	pr_debug("Untagged ports, VLAN %d: %llx\n", vlan->vid, info.untagged_ports);
+@@ -1150,9 +1198,14 @@ int otto_vlan_port_del(struct dsa_switch *ds, int port,
+ 	mutex_lock(&priv->reg_mutex);
+ 	pvid = priv->ports[port].pvid;
+ 
+-	/* Reset to default if removing the current PVID */
+-	if (vlan->vid == pvid)
++	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q && port != priv->r->cpu_port) {
++		if (priv->ports[port].pvid_bridge == vlan->vid)
++			priv->ports[port].pvid_bridge = 0;
++		rtldsa_commit_pvid(ds, port);
++	} else if (vlan->vid == pvid) {
++		/* Reset to default if removing the current PVID */
+ 		otto_vlan_port_pvid_set(priv, port, 0);
++	}
+ 
+ 	/* Get port memberships of this vlan */
+ 	priv->r->vlan_tables_read(vlan->vid, &info);
+diff --git a/dsa/otto_vlan.h b/dsa/otto_vlan.h
+index d256008..fd13238 100644
+--- a/dsa/otto_vlan.h
++++ b/dsa/otto_vlan.h
+@@ -161,6 +161,7 @@ void otto_vlan_931x_port_pvid_set(struct otto_dsa_priv *priv, int port, enum pbv
+ 
+ void otto_vlan_setup(struct otto_dsa_priv *priv);
+ void otto_vlan_port_untagged_set(struct otto_dsa_priv *priv, int port);
++void rtldsa_commit_pvid(struct dsa_switch *ds, int port);
+ int otto_vlan_port_filtering(struct dsa_switch *ds, int port, bool vlan_filtering,
+ 			     struct netlink_ext_ack *extack);
+ int otto_vlan_port_add(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan,

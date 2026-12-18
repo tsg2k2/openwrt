@@ -1,0 +1,90 @@
+rtl_otto: link-local frames by port for LACP and link aggregation
+
+The switch drops the slow protocols address (LACP) and can neither flood
+it to one port nor trap it anywhere the CR1000A's host sees: LACPDUs did
+not get through. And a link-local frame the host sent in a port's own VID
+to a member of a link aggregation group left by the member the group's
+hash picked, which is outside that VID half the time, so it was lost.
+
+Forward the slow protocols address, redirect a LACPDU from a user port to
+the CPU port with an ACL rule, and redirect a link-local frame from the
+CPU port in a port's own VID to that port.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 3745293..4cc2852 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -297,6 +297,61 @@ static void otto_dsa_930x_evc_setup(struct otto_dsa_priv *priv)
+ }
+ #endif
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++#define RTL930X_RMA_CTRL_0		0x9E60
++#define RTL930X_RMA_02_ACT		GENMASK(5, 4)	/* slow protocols (LACP) */
++
++static void otto_dsa_930x_redirect_rule(struct otto_dsa_priv *priv, int from, u16 vid,
++					const u8 *dmac, const u8 *dmac_m, int to)
++{
++	struct pie_rule r = {};
++
++	r.spn = from;
++	r.spn_m = 0x7f;
++	if (vid) {
++		r.itag = vid;
++		r.itag_m = 0xfff;
++	}
++	ether_addr_copy(r.dmac, dmac);
++	ether_addr_copy(r.dmac_m, dmac_m);
++	r.fwd_sel = true;
++	r.fwd_act = PIE_ACT_REDIRECT_TO_PORT;
++	r.fwd_data = to;
++	r.bypass_sel = true;
++	r.bypass_all = true;
++	r.bypass_igr_stp = true;
++	r.bypass_ibc_sc = true;
++	r.packet_cntr = -1;
++	if (priv->r->pie_rule_add(priv, &r))
++		dev_warn(priv->dev, "link-local rule %d -> %d not installed\n", from, to);
++}
++
++/* Link-local frames by port, where a VLAN cannot steer them: a LACPDU from a
++ * port goes to the CPU port (the switch has no flood action for the slow
++ * protocols address, and a trap goes to the silicon CPU port), and a
++ * link-local frame the host sends in a port's own VID goes to that port
++ * alone, where the hash of a link aggregation group would otherwise pick a
++ * member outside that VID and lose it.
++ */
++static void otto_dsa_930x_link_local_rules(struct otto_dsa_priv *priv)
++{
++	static const u8 slow[ETH_ALEN] = { 0x01, 0x80, 0xc2, 0x00, 0x00, 0x02 };
++	static const u8 ll[ETH_ALEN] = { 0x01, 0x80, 0xc2, 0x00, 0x00, 0x00 };
++	static const u8 exact[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	static const u8 ll_m[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0 };
++	struct dsa_port *dp;
++
++	regmap_write_bits(priv->map, RTL930X_RMA_CTRL_0, RTL930X_RMA_02_ACT, 0);
++	dsa_switch_for_each_user_port(dp, priv->ds) {
++		otto_dsa_930x_redirect_rule(priv, dp->index, 0, slow, exact,
++					    priv->r->cpu_port);
++		otto_dsa_930x_redirect_rule(priv, priv->r->cpu_port,
++					    dsa_tag_8021q_standalone_vid(dp), ll, ll_m,
++					    dp->index);
++	}
++}
++#endif
++
+ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ {
+ 	struct otto_dsa_priv *priv = ds->priv;
+@@ -380,6 +435,10 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ 	ds->assisted_learning_on_cpu_port = true;
+ 
+ 	priv->r->pie_init(priv);
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (priv->family_id == RTL9300_FAMILY_ID)
++		otto_dsa_930x_link_local_rules(priv);
++#endif
+ 
+ 	err = otto_tc_init(priv);
+ 	if (err)

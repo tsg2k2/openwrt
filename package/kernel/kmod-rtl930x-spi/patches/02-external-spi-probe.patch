@@ -1,0 +1,315 @@
+rtl83xx: probe as an external SPI slave below another router's switch port
+
+The driver gates its probe on checks that describe the Realtek SoC's own
+layout, none of which can pass when the RTL9303 hangs off an SPI bus:
+
+  - rtldsa_mdio_loaded() wants a "realtek,otto-mdio" node; the MDIO and
+    SerDes buses here are children of the SPI switch syscon and probed
+    already. rtldsa_ethernet_loaded() wants the conduit to be a platform
+    Ethernet device; ours is another switch's DSA user port, which
+    dsa_register_switch() resolves and defers on by itself.
+    rtldsa_phys_load_deferred() waits for PHYs on an MDIO bus this driver
+    creates, and on unrelated late PHY modules; phylink defers per port.
+  - The L3 engine is skipped: routing is the upstream router's, and the
+    engine's trap routes target an internal CPU port that does not exist
+    here, so frames to the router's own address were routed into it and
+    dropped. A warm reboot does not reset the chip, so the probe also
+    clears the router-MAC table and the route controls.
+  - The MoCA PHY sits on the SoC's MDIO bus, not one of the switch's:
+    such a port is skipped instead of failing the probe. A port whose PHY
+    phylib drives can opt out of hardware PHY polling
+    ("realtek,no-hw-polling"), which otherwise knocks its link down about a
+    second after it comes up (lan1/lan2/lan10g on the CR1000A).
+  - Counters are read over SPI, which sleeps and takes milliseconds per
+    access: the 931x table-locked path with a cached .get_stats64 and a
+    3 s poll, instead of reads under a spinlock in atomic context.
+  - A module reload releases the dsa_port entries dsa_switch_shutdown()
+    leaves in the tree, which made the next probe fail with -EEXIST.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index b12911d..4f59eed 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -944,6 +944,7 @@ static void otto_dsa_switch_irq_disable(struct otto_dsa_priv *priv)
+ 		regmap_write(priv->map, priv->r->imr_glb, 0);
+ }
+ 
++#ifndef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
+ static bool otto_dsa_phy_load_deferred(struct phy_device *phydev)
+ {
+ 	struct device *d = &phydev->mdio.dev;
+@@ -953,9 +954,17 @@ static bool otto_dsa_phy_load_deferred(struct phy_device *phydev)
+ 
+ 	return driver_deferred_probe_check_state(d) == -EPROBE_DEFER;
+ }
++#endif
+ 
+ static bool otto_dsa_phys_load_deferred(void)
+ {
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* External-SPI: the user-port PHYs hang off an MDIO bus this very
++	 * driver creates, so they cannot exist before we probe - waiting for
++	 * them here deadlocks.  phylink defers per-port instead.
++	 */
++	return false;
++#else
+ 	struct device_node *phy_node;
+ 	struct phy_device *phydev;
+ 	struct device_node *dn;
+@@ -984,6 +993,7 @@ static bool otto_dsa_phys_load_deferred(void)
+ 	}
+ 
+ 	return false;
++#endif
+ }
+ 
+ /*
+@@ -994,6 +1004,14 @@ static bool otto_dsa_phys_load_deferred(void)
+  */
+ static int otto_dsa_ethernet_loaded(struct platform_device *pdev)
+ {
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* External-SPI: our conduit is another switch's DSA user port, not a
++	 * platform ethernet device, so this SoC-shaped check can never pass.
++	 * dsa_register_switch() resolves the conduit properly and defers on
++	 * its own if it is not up yet.
++	 */
++	return 0;
++#else
+ 	struct platform_device *eth_pdev;
+ 	struct device_node *port_np;
+ 	struct device_node *eth_np;
+@@ -1017,10 +1035,18 @@ static int otto_dsa_ethernet_loaded(struct platform_device *pdev)
+ 	}
+ 
+ 	return ret;
++#endif
+ }
+ 
+ static int otto_dsa_mdio_loaded(void)
+ {
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* External-SPI: there is no realtek,otto-mdio node - the MDIO and
++	 * SerDes buses are children of the SPI switch syscon instead, and are
++	 * already probed by the time we get here.
++	 */
++	return 0;
++#else
+ 	struct device_node *dn;
+ 
+ 	/* Check if all buses of the Realtek MDIO controller are registered. */
+@@ -1042,6 +1068,7 @@ static int otto_dsa_mdio_loaded(void)
+ 	of_node_put(dn);
+ 
+ 	return 0;
++#endif
+ }
+ 
+ static int otto_dsa_ports_probe(struct otto_dsa_priv *priv)
+@@ -1235,9 +1262,21 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
+ 	for (int i = 0; i < 4; i++)
+ 		priv->mirror_group_ports[i] = -1;
+ 
++#ifndef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
+ 	err = otto_l3_probe(dev, priv);
+ 	if (err)
+ 		goto err_register_l3;
++#else
++	/* External-SPI: the switch hangs below another router's switch port and
++	 * forwards at L2 only; routing is that router's. The L3 engine would
++	 * program router MACs and trap routes whose trap target is the chip's
++	 * internal CPU port, which does not exist here: every unicast frame to
++	 * the router's own address was routed into it and dropped. A warm
++	 * reboot does not reset the chip, so undo whatever an earlier driver
++	 * left programmed there.
++	 */
++	otto_l3_external_quiesce(priv);
++#endif
+ 
+ 	/* TODO: put this into l2_setup() */
+ 	if (priv->r->spcl_trap_eapol_ctrl) {
+@@ -1263,12 +1302,14 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ 
++#ifndef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
+ err_register_l3:
+ 	otto_dsa_switch_irq_disable(priv);
+ 	if (priv->link_state_irq_requested)
+ 		free_irq(priv->link_state_irq, priv->ds);
+ 	cancel_delayed_work_sync(&priv->counters_work);
+ 	dsa_unregister_switch(priv->ds);
++#endif
+ err_register_switch:
+ 	otto_tc_cleanup(priv);
+ 	destroy_workqueue(priv->wq);
+@@ -1303,6 +1344,26 @@ static void otto_dsa_sw_remove(struct platform_device *pdev)
+ 
+ 	otto_tc_cleanup(priv);
+ 
++	/* dsa_switch_shutdown() leaves stale dsa_port entries in dst->ports,
++	 * causing -EEXIST in dsa_switch_find() on the next probe (module reload).
++	 * Manually release our ports and reset dst->setup so reload works cleanly. */
++	{
++		struct dsa_switch_tree *dst = priv->ds->dst;
++		struct dsa_port *dp, *next;
++
++		if (dst) {
++			list_for_each_entry_safe(dp, next, &dst->ports, list) {
++				if (dp->ds == priv->ds) {
++					list_del(&dp->list);
++					kfree(dp);
++				}
++			}
++			dst->setup = false;
++			pr_info("rtl83xx: released switch ports from DSA tree %d\n",
++				dst->index);
++		}
++	}
++
+ 	destroy_workqueue(priv->wq);
+ 
+ 	dev_set_drvdata(&pdev->dev, NULL);
+diff --git a/dsa/otto_l3.c b/dsa/otto_l3.c
+index ff2eda4..0e888e7 100644
+--- a/dsa/otto_l3.c
++++ b/dsa/otto_l3.c
+@@ -5055,12 +5055,39 @@ static const struct of_device_id otto_l3_of_ids[] = {
+ 	{ /* sentinel */ }
+ };
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++/* External-SPI: the chip must not terminate L3. Leave it as an L3-unused chip
++ * comes up: no router MAC, and the route controls at their reset values (the
++ * values otto_l3_930x_setup() overwrites), whatever an earlier boot left.
++ */
++void otto_l3_external_quiesce(struct otto_dsa_priv *priv)
++{
++	u32 data[7] = {};
++
++	if (priv->family_id != RTL9300_FAMILY_ID)
++		return;
++
++	for (int i = 0; i < MAX_ROUTER_MACS; i++)
++		otto_table_write(RTL9300_TBL_L3_ROUTER_MAC, i, &data);
++
++	regmap_write(priv->map, RTL930X_L3_IPUC_ROUTE_CTRL, 0x00002000);
++	regmap_write(priv->map, RTL930X_L3_IP6UC_ROUTE_CTRL, 0x00014580);
++	regmap_write(priv->map, RTL930X_L3_IPMC_ROUTE_CTRL, 0x00000500);
++	regmap_write(priv->map, RTL930X_L3_IP6MC_ROUTE_CTRL, 0x00012880);
++	regmap_clear_bits(priv->map, RTL930X_L3_IP_ROUTE_CTRL, 0x3 << 8);
++	regmap_clear_bits(priv->map, RTL930X_L3_HOST_TBL_CTRL, BIT(3) | BIT(2));
++}
++#endif
++
+ void otto_l3_remove(struct otto_dsa_priv *priv)
+ {
+ 	struct otto_l3_ctrl *ctrl = priv->l3_ctrl;
+ 	struct otto_l3_rmac_dev *d, *dtmp;
+ 	struct otto_l3_route *r, *tmp;
+ 
++	if (!ctrl)	/* never probed (external-SPI) */
++		return;
++
+ 	/* A replay would register the FIB notifier again */
+ 	disable_delayed_work_sync(&ctrl->resync_work);
+ 	/* DSA fast ages the ports again as it takes them down */
+diff --git a/dsa/otto_l3.h b/dsa/otto_l3.h
+index 702ad86..ce6aea4 100644
+--- a/dsa/otto_l3.h
++++ b/dsa/otto_l3.h
+@@ -210,4 +210,8 @@ int otto_l3_flow_nexthop_get(struct otto_dsa_priv *priv, struct otto_l3_nexthop
+ 			     u64 smac, u64 dmac, u16 vlan, int port);
+ void otto_l3_flow_nexthop_put(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh);
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++void otto_l3_external_quiesce(struct otto_dsa_priv *priv);
++#endif
++
+ #endif /* _OTTO_L3_H */
+diff --git a/dsa/otto_rtl930x.c b/dsa/otto_rtl930x.c
+index 9f8d466..44ca889 100644
+--- a/dsa/otto_rtl930x.c
++++ b/dsa/otto_rtl930x.c
+@@ -407,10 +407,18 @@ const struct otto_dsa_cfg otto_dsa_930x_cfg = {
+ 	.stat_port_prv_mib = RTL930X_STAT_PORT_PRVTE_CNTR,
+ 	.mib_desc = &otto_stats_930x_mib_desc,
+ 	.drop_desc = &otto_stats_930x_drop_desc,
+-	.stat_counters_lock = otto_stats_counters_lock_register,
+-	.stat_counters_unlock = otto_stats_counters_unlock_register,
+-	.stat_update_counters_atomically = otto_stats_update_counters_atomically,
+-	.stat_counter_poll_interval = OTTO_STATS_COUNTERS_POLL_INTERVAL,
++	/* CR1000A external-SPI: counter registers are read over SPI, which can
++	 * sleep and takes ~ms per access.  The native rtl930x path holds a
++	 * spinlock and reads the HW inside .get_stats64 (atomic context) via
++	 * stat_update_counters_atomically - over SPI that means sleeping under a
++	 * spinlock and multi-second lock holds, which RCU-stalls the CPU when
++	 * anything reads stats (ethtool -S, /proc/net/dev, LuCI).  Use the
++	 * rtl931x-style table path instead: a sleeping mutex around the HW reads,
++	 * no HW access in .get_stats64 (it returns the cached link_stat prepared
++	 * by the poll worker), and a fast (3s) poll so the cache stays fresh. */
++	.stat_counters_lock = otto_stats_counters_lock_table,
++	.stat_counters_unlock = otto_stats_counters_unlock_table,
++	.stat_counter_poll_interval = OTTO_STATS_COUNTERS_FAST_POLL_INTERVAL,
+ 	.traffic_enable = rtl930x_traffic_enable,
+ 	.traffic_disable = rtl930x_traffic_disable,
+ 	.traffic_set = rtl930x_traffic_set,
+diff --git a/mdio-realtek-otto.c b/mdio-realtek-otto.c
+index 34db02c..5c515a0 100644
+--- a/mdio-realtek-otto.c
++++ b/mdio-realtek-otto.c
+@@ -212,6 +212,7 @@
+ struct rtmd_port {
+ 	int page;
+ 	bool raw;
++	bool no_hw_poll;
+ 	u8 smi_addr;
+ 	u8 smi_bus;
+ };
+@@ -852,6 +853,16 @@ static int rtmd_930x_setup_polling(struct rtmd_ctrl *ctrl)
+ 
+ 	/* Define PHY specific polling parameters */
+ 	for_each_phy_port(ctrl, pn) {
++		/* A port whose PHY is driven by phylib/phylink must stay
++		 * SerDes-driven as set above.  If the hardware poller reads
++		 * it too, the two fight: the port links, the poller's own PHY
++		 * read knocks it back down about a second later, and it stays
++		 * down - the MAC never receives.  phylink owns the switch-side
++		 * link for these ports via mac_link_up().
++		 */
++		if (ctrl->port[pn].no_hw_poll)
++			continue;
++
+ 		if (rtmd_get_phy_info(ctrl, pn, &phyinfo))
+ 			continue;
+ 
+@@ -1041,14 +1052,26 @@ static int rtmd_map_ports(struct device *dev)
+ 			return dev_err_probe(dev, -EINVAL, "%pfwP no bus number\n",
+ 					     fw_bus ?: fw_phy);
+ 
+-		if (smi_bus >= ctrl->cfg->num_buses)
+-			return dev_err_probe(dev, -EINVAL, "%pfwP illegal bus number\n", fw_bus);
++		/* A switch port's PHY does not have to sit on THIS controller's
++		 * buses: the CR1000A reaches its MoCA PHY over the SoC's own
++		 * MDIO bus.  Such a port is not ours to drive - leave it to
++		 * phylink and carry on instead of failing the whole probe with
++		 * "illegal bus number" (the foreign controller's reg is an
++		 * address, not a bus index).
++		 */
++		if (smi_bus >= ctrl->cfg->num_buses) {
++			dev_dbg(dev, "%pfwP: PHY on a foreign MDIO bus, skipping\n",
++				fw_port);
++			continue;
++		}
+ 
+ 		if (fwnode_device_is_compatible(fw_phy, "ethernet-phy-ieee802.3-c45"))
+ 			ctrl->bus[smi_bus].is_c45 = true;
+ 
+ 		ctrl->port[pn].smi_bus = smi_bus;
+ 		ctrl->port[pn].smi_addr = smi_addr;
++		ctrl->port[pn].no_hw_poll =
++			fwnode_property_present(fw_port, "realtek,no-hw-polling");
+ 		__set_bit(pn, ctrl->phy_ports);
+ 	}
+ 

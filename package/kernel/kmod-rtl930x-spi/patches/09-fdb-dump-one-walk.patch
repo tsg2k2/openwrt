@@ -1,0 +1,197 @@
+rtl83xx: one L2 table walk serves the FDB dump of every port
+
+A bridge FDB dump asks each port in turn, and asks a port again when the
+netlink message fills up. Each request walked all 16384 L2 rows and the
+CAM. Over SPI a walk takes about 6 s, and the caller holds RTNL the whole
+time: with three bridged ports, `bridge fdb show` took 18-24 s and an
+unrelated `ip link` waited 17 s behind it.
+
+The first request now walks the table once into a snapshot of the valid
+unicast entries, and the requests that follow within a second are served
+from it. An FDB or next-hop change made through the driver drops the
+snapshot; entries the hardware learns or ages in that second show up in
+the next dump. The callback's return value is passed back, so a full
+message is continued by the core instead of being cut short.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index bba3e22..2d69eac 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -1416,6 +1416,7 @@ static void otto_dsa_sw_remove(struct platform_device *pdev)
+ 		free_irq(priv->link_state_irq, priv->ds);
+ 	dsa_unregister_switch(priv->ds);
+ 
++	otto_fdb_snap_drop(priv);
+ 	otto_tc_cleanup(priv);
+ 
+ 	/* dsa_switch_shutdown() leaves stale dsa_port entries in dst->ports,
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index ff475a2..f330391 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -608,6 +608,7 @@ struct otto_dsa_priv {
+ 	struct otto_dsa_port ports[OTTO_DSA_MAX_PORTS];
+ 	struct regmap *map;
+ 	struct mutex reg_mutex;		/* Mutex for individual register manipulations */
++	struct otto_fdb_snap *fdb_snap;	/* last L2 table walk, under reg_mutex */
+ 	struct mutex pie_mutex;		/* Mutex for Packet Inspection Engine */
+ 	u32 pie_failed_blocks;		/* RTL930x blocks disabled after failed rollback */
+ 	int link_state_irq;
+diff --git a/dsa/otto_fdb.c b/dsa/otto_fdb.c
+index 1f3b3e4..1cb1525 100644
+--- a/dsa/otto_fdb.c
++++ b/dsa/otto_fdb.c
+@@ -210,6 +210,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh)
+ 	 * claim the entry we settled on in between.
+ 	 */
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	idx = otto_l2_find(priv, seed, &e);
+ 
+@@ -287,6 +288,7 @@ bool otto_fdb_nexthop_current(struct otto_dsa_priv *priv, struct otto_l3_nexthop
+ 	struct otto_l2_entry e = {};
+ 
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	return otto_fdb_nexthop_entry(priv, nh, &e) && e.port == nh->port;
+ }
+@@ -392,6 +394,7 @@ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ 	}
+ 
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	idx = otto_l2_find_slot(priv, seed, &e);
+ 	if (idx < 0)
+@@ -426,6 +429,7 @@ int otto_fdb_port_del(struct dsa_switch *ds, int port,
+ 	pr_debug("In %s, mac %llx, vid: %d\n", __func__, mac, vid);
+ 
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	h = otto_fdb_hold_lookup(priv, seed);
+ 	if (!h)
+@@ -459,12 +463,38 @@ int otto_fdb_port_del(struct dsa_switch *ds, int port,
+ 	return 0;
+ }
+ 
+-int otto_fdb_port_dump(struct dsa_switch *ds, int port,
+-		       dsa_fdb_dump_cb_t *cb, void *data)
++/* A dump of the bridge FDB asks every port in turn, and resumes the same port
++ * when the netlink message fills up; each request used to walk all 16K L2 rows.
++ * Over SPI one walk takes about 6 s and the caller holds RTNL throughout, so
++ * one walk now serves the dumps that follow it for OTTO_FDB_SNAP_MS. A change
++ * made through the driver drops the snapshot.
++ */
++#define OTTO_FDB_SNAP_MS	1000
++
++struct otto_fdb_snap_entry {
++	u8 mac[ETH_ALEN];
++	u16 rvid;
++	bool is_static;
++	int port;
++};
++
++struct otto_fdb_snap {
++	unsigned long taken;	/* jiffies at the end of the walk */
++	int n;
++	struct otto_fdb_snap_entry e[];
++};
++
++/* Caller holds reg_mutex */
++void otto_fdb_snap_drop(struct otto_dsa_priv *priv)
+ {
+-	struct otto_dsa_priv *priv = ds->priv;
++	kfree(priv->fdb_snap);
++	priv->fdb_snap = NULL;
++}
+ 
+-	guard(mutex)(&priv->reg_mutex);
++static int otto_fdb_snap_take(struct otto_dsa_priv *priv)
++{
++	struct otto_fdb_snap *snap = NULL, *t;
++	int cap = 0, n = 0;
+ 
+ 	for (int i = 0; i < priv->l2_rows; i++) {
+ 		struct otto_l2_entry e = {};
+@@ -477,8 +507,63 @@ int otto_fdb_port_dump(struct dsa_switch *ds, int port,
+ 		if (!e.valid || e.type != L2_UNICAST || e.is_trunk)
+ 			continue;
+ 
+-		if (e.port == port || e.port == priv->r->port_ignore)
+-			cb(e.mac, e.rvid, e.is_static, data);
++		if (n == cap) {
++			cap = cap ? 2 * cap : 64;
++			t = krealloc(snap, struct_size(snap, e, cap), GFP_KERNEL);
++			if (!t) {
++				kfree(snap);
++				return -ENOMEM;
++			}
++			snap = t;
++		}
++		memcpy(snap->e[n].mac, e.mac, ETH_ALEN);
++		snap->e[n].rvid = e.rvid;
++		snap->e[n].is_static = e.is_static;
++		snap->e[n].port = e.port;
++		n++;
++	}
++
++	if (!snap) {
++		snap = kzalloc(sizeof(*snap), GFP_KERNEL);
++		if (!snap)
++			return -ENOMEM;
++	}
++	snap->n = n;
++	snap->taken = jiffies;
++
++	otto_fdb_snap_drop(priv);
++	priv->fdb_snap = snap;
++
++	return 0;
++}
++
++int otto_fdb_port_dump(struct dsa_switch *ds, int port,
++		       dsa_fdb_dump_cb_t *cb, void *data)
++{
++	struct otto_dsa_priv *priv = ds->priv;
++	struct otto_fdb_snap *snap;
++	int err;
++
++	guard(mutex)(&priv->reg_mutex);
++
++	snap = priv->fdb_snap;
++	if (!snap || time_after(jiffies, snap->taken + msecs_to_jiffies(OTTO_FDB_SNAP_MS))) {
++		err = otto_fdb_snap_take(priv);
++		if (err)
++			return err;
++		snap = priv->fdb_snap;
++	}
++
++	for (int i = 0; i < snap->n; i++) {
++		struct otto_fdb_snap_entry *e = &snap->e[i];
++
++		if (e->port != port && e->port != priv->r->port_ignore)
++			continue;
++
++		/* -EMSGSIZE: the message is full, the core asks again */
++		err = cb(e->mac, e->rvid, e->is_static, data);
++		if (err)
++			return err;
+ 	}
+ 
+ 	return 0;
+diff --git a/dsa/otto_fdb.h b/dsa/otto_fdb.h
+index 566df39..3ae1b47 100644
+--- a/dsa/otto_fdb.h
++++ b/dsa/otto_fdb.h
+@@ -15,6 +15,7 @@ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ int otto_fdb_port_del(struct dsa_switch *ds, int port,
+ 		      const unsigned char *addr, u16 vid,
+ 		      const struct dsa_db db);
++void otto_fdb_snap_drop(struct otto_dsa_priv *priv);
+ int otto_fdb_port_dump(struct dsa_switch *ds, int port,
+ 		       dsa_fdb_dump_cb_t *cb, void *data);
+ int otto_fdb_port_mdb_add(struct dsa_switch *ds, int port,

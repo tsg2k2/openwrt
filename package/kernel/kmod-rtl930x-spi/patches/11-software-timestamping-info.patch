@@ -1,0 +1,39 @@
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 2d69eac..be4246f 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -810,6 +810,16 @@ static int otto_dsa_port_bridge_flags(struct dsa_switch *ds, int port,
+ 	return 0;
+ }
+ 
++/* The switch timestamps nothing and has no PHC.  Answering at all is still
++ * the difference between ethtool reporting the software timestamping the
++ * core provides and failing the query outright.
++ */
++static int otto_dsa_get_ts_info(struct dsa_switch *ds, int port,
++				struct kernel_ethtool_ts_info *ts)
++{
++	return 0;
++}
++
+ const struct dsa_switch_ops rtldsa_83xx_switch_ops = {
+ 	.get_tag_protocol	= otto_dsa_get_tag_protocol,
+ 	.setup			= otto_dsa_83xx_setup,
+@@ -832,6 +842,8 @@ const struct dsa_switch_ops rtldsa_83xx_switch_ops = {
+ 	.port_change_mtu	= otto_mac_port_change_mtu,
+ 	.port_max_mtu		= otto_mac_port_max_mtu,
+ 
++	.get_ts_info		= otto_dsa_get_ts_info,
++
+ 	.support_eee		= otto_mac_support_eee,
+ 	.set_mac_eee		= otto_mac_set_eee,
+ 
+@@ -896,6 +908,8 @@ const struct dsa_switch_ops rtldsa_93xx_switch_ops = {
+ 	.port_change_mtu	= otto_mac_port_change_mtu,
+ 	.port_max_mtu		= otto_mac_port_max_mtu,
+ 
++	.get_ts_info		= otto_dsa_get_ts_info,
++
+ 	.support_eee		= otto_mac_support_eee,
+ 	.set_mac_eee		= otto_mac_set_eee,
+ 

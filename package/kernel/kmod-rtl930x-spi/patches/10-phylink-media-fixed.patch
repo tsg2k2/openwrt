@@ -1,0 +1,78 @@
+diff --git a/pcs-rtl-otto.c b/pcs-rtl-otto.c
+index 7deda71..7346d8b 100644
+--- a/pcs-rtl-otto.c
++++ b/pcs-rtl-otto.c
+@@ -18,6 +18,31 @@
+ 
+ #include "rtpcs_spi.h"
+ 
++/*
++ * The realtek target's phylink passes the physical media to pcs_config()
++ * (its patch 744); this kernel's phylink does not. Every CR1000A lane runs
++ * into an on-board PHY or a fixed board link, never an SFP cage, so the
++ * media is a fixed fact of the interface mode. Map it the way this driver
++ * chose the attachment before it learned the media: the BASE-X and
++ * 10GBASE-R modes as a direct SerDes link, every other mode as a PHY.
++ */
++#ifndef RTPCS_HAVE_PHYLINK_MEDIA
++enum phylink_media_type {
++	PHYLINK_MEDIA_UNSPEC,
++	PHYLINK_MEDIA_NONE,
++	PHYLINK_MEDIA_OPTICAL,
++	PHYLINK_MEDIA_DAC_PASSIVE,
++	PHYLINK_MEDIA_CABLE_ACTIVE,
++	PHYLINK_MEDIA_PHY,
++};
++
++struct phylink_media {
++	enum phylink_media_type type;
++	unsigned int cable_len_m;
++	u64 generation;
++};
++#endif
++
+ /*
+  * Compat for kernel 6.12: linux/phy/phy-common-props.h (manual lane-polarity
+  * lookup) and the scoped fwnode child iterator do not exist yet.  No board
+@@ -5582,7 +5607,9 @@ static struct phylink_pcs *rtpcs_pcs_get(struct fwnode_reference_args *pcsspec,
+ 			link->port = sds->link_port[link_idx];
+ 			link->sds = sds;
+ 			link->pcs.ops = sds->ctrl->cfg->pcs_ops;
++#ifdef RTPCS_HAVE_PHYLINK_MEDIA
+ 			link->pcs.media_teardown = true;
++#endif
+ 
+ 			sds->link[link_idx] = link;
+ 		}
+@@ -5697,6 +5724,31 @@ static int rtpcs_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++#ifndef RTPCS_HAVE_PHYLINK_MEDIA
++static int rtpcs_pcs_config_fixed_media(struct phylink_pcs *pcs, unsigned int neg_mode,
++					phy_interface_t interface,
++					const unsigned long *advertising,
++					bool permit_pause_to_mac)
++{
++	struct phylink_media media = { .type = PHYLINK_MEDIA_PHY };
++
++	switch (interface) {
++	case PHY_INTERFACE_MODE_100BASEX:
++	case PHY_INTERFACE_MODE_1000BASEX:
++	case PHY_INTERFACE_MODE_2500BASEX:
++	case PHY_INTERFACE_MODE_10GBASER:
++		media.type = PHYLINK_MEDIA_OPTICAL;
++		break;
++	default:
++		break;
++	}
++
++	return rtpcs_pcs_config(pcs, neg_mode, interface, advertising,
++				permit_pause_to_mac, &media);
++}
++#define rtpcs_pcs_config rtpcs_pcs_config_fixed_media
++#endif
++
+ static const struct phylink_pcs_ops rtpcs_pcs_ops = {
+ 	.pcs_enable		= rtpcs_pcs_enable,
+ 	.pcs_disable		= rtpcs_pcs_disable,

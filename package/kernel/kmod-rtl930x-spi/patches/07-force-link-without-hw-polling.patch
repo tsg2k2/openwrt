@@ -1,0 +1,51 @@
+rtl83xx: force the MAC link on a port left out of hardware polling
+
+mac_link_up() leaves a statically described PHY to the hardware poller and
+drops force mode.  A realtek,no-hw-polling port is not polled, so nothing
+tells its MAC the link is up: after a power-on the port shows link and
+forwarding but the MAC passes no frames in either direction (the poller's
+state from an earlier boot survives a warm reboot, which hid it).  Every
+RTL9303 user port on the CR1000A is such a port.  Keep them forced, as phylink
+owns their link.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 512928f..bba3e22 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -1195,6 +1195,8 @@ static int otto_dsa_ports_probe(struct otto_dsa_priv *priv)
+ 		if (!of_property_read_string(dn, "managed", &managed) &&
+ 		    !strcmp(managed, "in-band-status"))
+ 			priv->ports[pn].inband = true;
++		priv->ports[pn].no_hw_poll =
++			of_property_read_bool(dn, "realtek,no-hw-polling");
+ 	}
+ 
+ 	return 0;
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index 014d823..ff475a2 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -178,6 +178,7 @@ struct otto_dsa_port {
+ 	bool eee_tx_lpi;
+ 	bool has_pcs;
+ 	bool inband;
++	bool no_hw_poll;
+ 	int led_set;
+ 	int leds_on_this_port;
+ 	struct otto_stats_counter_state counters;
+diff --git a/dsa/otto_mac.c b/dsa/otto_mac.c
+index c2e6444..8d5477b 100644
+--- a/dsa/otto_mac.c
++++ b/dsa/otto_mac.c
+@@ -612,8 +612,9 @@ static void otto_mac_93xx_phylink_link_up(struct phylink_config *config,
+ 	force_dynamic_phy = dynamic_phy &&
+ 		(!phylink_autoneg_inband(mode) ||
+ 		 interface == PHY_INTERFACE_MODE_SGMII);
++	/* A realtek,no-hw-polling port has no poller to bring the MAC's link up. */
+ 	keep_forced = dsa_port_is_cpu(dp) || mode == MLO_AN_FIXED ||
+-		      force_dynamic_phy;
++		      force_dynamic_phy || priv->ports[port].no_hw_poll;
+ 	if (dynamic_phy &&
+ 	    (interface == PHY_INTERFACE_MODE_SGMII ||
+ 	     interface == PHY_INTERFACE_MODE_USXGMII)) {

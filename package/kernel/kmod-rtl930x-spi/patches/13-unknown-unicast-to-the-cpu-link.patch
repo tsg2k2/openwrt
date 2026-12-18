@@ -1,0 +1,56 @@
+rtl_otto: unknown unicast reaches the Ethernet CPU port
+
+Upstream floods unknown unicast to the front ports only and traps a
+standalone port's lookup misses to the CPU. On the CR1000A the CPU port
+is an Ethernet link to the SoC, whose bridge also holds the Wi-Fi ports,
+and a trap goes to the silicon CPU port, which that link does not use.
+A LAN host's unicast to a Wi-Fi client the switch has not learned was
+dropped until the client next sent through the host (1 of 200 packets
+arrived after its FDB entry went), and a standalone port's misses would
+never reach the host. Keep the CPU port in the unknown unicast flood and
+forward lookup misses, as before.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index be4246f..0b5d8d2 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -139,8 +139,15 @@ static void otto_l2_port_sync_uc_lm(struct otto_dsa_priv *priv, int port)
+ 	if (!priv->ports[port].phy && !priv->ports[port].has_pcs)
+ 		return;
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* A trap goes to the silicon CPU port, which an Ethernet-attached
++	 * host does not use; the flood reaches it through the port's VLAN.
++	 */
++	action = OTTO_L2_ACTION_FORWARD;
++#else
+ 	action = priv->ports[port].bridged ? OTTO_L2_ACTION_FORWARD
+ 					   : OTTO_L2_ACTION_TRAP2CPU;
++#endif
+ 	priv->r->l2_set_uc_lm_act(priv, port, action);
+ }
+ 
+diff --git a/dsa/otto_l2.c b/dsa/otto_l2.c
+index 783afbf..db5292d 100644
+--- a/dsa/otto_l2.c
++++ b/dsa/otto_l2.c
+@@ -951,9 +951,18 @@ void otto_l2_930x_learning_setup(struct otto_dsa_priv *priv)
+ 	/* Portmask for flooding broadcast traffic (CPU included) */
+ 	regmap_write(priv->map, RTL930X_L2_BC_FLD_PMSK, RTL930X_MC_PMASK_ALL_PORTS);
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* The CPU port is an Ethernet link to a host whose bridge also holds
++	 * ports outside this switch (Wi-Fi): a lookup miss may be for one of
++	 * them, so unknown unicast floods to the CPU port too.
++	 */
++	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
++		     RTL930X_MC_PMASK_ALL_PORTS);
++#else
+ 	/* Unknown unicast: front-panel ports only, no CPU soft-trap */
+ 	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
+ 		     RTL930X_MC_PMASK_FRONT_PORTS);
++#endif
+ 
+ 	/* Limit learning to maximum: 32k entries, after that just flood (bits 0-1) */
+ 	regmap_write(priv->map, RTL930X_L2_LRN_CONSTRT_CTRL, (0x7fff << 2) | 0);

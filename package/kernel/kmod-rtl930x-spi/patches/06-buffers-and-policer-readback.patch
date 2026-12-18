@@ -1,0 +1,222 @@
+rtl930x: a deep packet buffer for ports slower than the CPU link; policer read-back
+
+At reset every port sits in flow-control group 0: 0x34 pages per egress
+queue and 0x98 pages of ingress backlog. Behind the 10G CPU link the
+line-rate bursts toward a 1G/2.5G port overflowed both (EGR_QUEUE drops
+equal to TCP's retransmits; 10G -> 2.5G lost 17 k segments in 12 s), and
+pause on the CPU link held every port back for one slow one. The FC_*
+thresholds give a port below 10G a deep egress drop group (0x200 pages
+per queue, chosen at every link-up), the CPU port an ingress group of
+0xa00 pages, and the system levels sit above both, programmed after the
+SDK-profile levels upstream sets.
+
+A port's egress queue limit only counts while the ingress port is
+congested (FC_PORT_EGR_DROP_CTRL REF_RXCNGST, set on every port), so a
+queue fed by the CPU link really grows until the system LO level. At
+0xa00 pages (640 KB) that cut TCP over the MoCA port, whose 4 ms round
+trip needs about 1.2 MB in flight at 2.5 Gbit/s, to 2.0-2.07 Gbit/s
+with drops equal to the retransmits. System levels 0xe00/0xd00 and a
+CPU ingress group of 0xa00/0x800 carry 2.32-2.35 both ways; 0xf00 runs
+the buffer (DROP_ALL 0xfe0) out and drops on receive at every port.
+
+The port rate limiter logs its programmed and read-back values: an
+egress police on the MoCA port once reported in_hw with the register at
+its reset value.
+
+---
+diff --git a/dsa/otto_mac.c b/dsa/otto_mac.c
+index 9b69215..c2e6444 100644
+--- a/dsa/otto_mac.c
++++ b/dsa/otto_mac.c
+@@ -13,6 +13,7 @@
+ 
+ #include "otto_mac.h"
+ #include "otto_dsa.h"
++#include "otto_qos.h"
+ 
+ /* Both length fields are 14 bits wide (hardware maximum 16383 bytes). */
+ #define RTLDSA_MAC_MAX_LEN_FIELD		GENMASK(13, 0)
+@@ -695,6 +696,9 @@ static void otto_mac_93xx_phylink_link_up(struct phylink_config *config,
+ 					       interface);
+ 
+ restart:
++	if (priv->family_id == RTL9300_FAMILY_ID)
++		rtldsa_930x_port_buffer_speed(priv, port, speed);
++
+ 	/* Restart TX/RX to port */
+ 	regmap_update_bits(priv->map, priv->r->mac_port_ctrl(port), 0x3, 0x3);
+ }
+diff --git a/dsa/otto_qos.c b/dsa/otto_qos.c
+index 2aa2ab2..d465e22 100644
+--- a/dsa/otto_qos.c
++++ b/dsa/otto_qos.c
+@@ -74,6 +74,104 @@
+ #define RTL931X_SCHED_Q_WEIGHT			GENMASK(6, 0)
+ 
+ #define RTL930X_QM_INTPRI2QID_CTRL		(0xA320)
++
++/*
++ * Packet-buffer admission (flow control), in 12-bit page counts; each threshold is an
++ * ON (bits 27:16) / OFF (bits 11:0) hysteresis pair. Addresses from the Realtek SDK's
++ * longan register table (FC_*), checked against the registers this driver already uses.
++ */
++/* egress queue drop threshold of queue (0-11) in drop group set (0-3) */
++#define RTL930X_FC_Q_EGR_DROP_THR(queue, set)	(0x791C + ((((queue) << 2) + (set)) << 2))
++#define RTL930X_FC_Q_EGR_DROP_THR_ON_MASK	GENMASK(27, 16)
++#define RTL930X_FC_Q_EGR_DROP_THR_SETS		4
++/* a port's egress drop group, 2 bits per port */
++#define RTL930X_FC_PORT_EGR_DROP_GRP(port)	(0x79DC + ((port) / 16) * 4)
++/* a port's ingress threshold group, 2 bits per port */
++#define RTL930X_FC_PORT_IGR_GRP(port)		(0xD8F4 + ((port) / 16) * 4)
++#define RTL930X_FC_GRP_SHIFT(port)		(((port) % 16) * 2)
++/* ingress pause (flow control on) and congestion drop (off) thresholds of group grp */
++#define RTL930X_FC_IGR_PAUSE_HI(grp)		(0xD8A4 + (grp) * 4)
++#define RTL930X_FC_IGR_PAUSE_LO(grp)		(0xD8B4 + (grp) * 4)
++#define RTL930X_FC_IGR_CNGST_HI(grp)		(0xD8C4 + (grp) * 4)
++#define RTL930X_FC_IGR_CNGST_LO(grp)		(0xD8D4 + (grp) * 4)
++/* system-wide levels: above the low ones every port is held to its LO thresholds */
++#define RTL930X_FC_GLB_PAUSE_HI			(0xD880)
++#define RTL930X_FC_GLB_PAUSE_LO			(0xD884)
++#define RTL930X_FC_GLB_CNGST_HI			(0xD888)
++#define RTL930X_FC_GLB_CNGST_LO			(0xD88C)
++/* the same four levels while jumbo frames hold buffer */
++#define RTL930X_FC_JUMBO_PAUSE_HI		(0xD890)
++#define RTL930X_FC_JUMBO_PAUSE_LO		(0xD894)
++#define RTL930X_FC_JUMBO_CNGST_HI		(0xD898)
++#define RTL930X_FC_JUMBO_CNGST_LO		(0xD89C)
++#define RTL930X_FC_THR(on, off)			(((on) << 16) | (off))
++#define RTL930X_FC_QUEUES			12
++
++/*
++ * The groups used here: egress drop group 1 for a port slower than the CPU port's link,
++ * ingress group 3 for the CPU port. Reset values put every port in group 0 with 0x34
++ * pages per egress queue and 0x98 pages of ingress backlog, about 13 KB and 39 KB: the
++ * line-rate bursts a 10G CPU link delivers toward a 1G or 2.5G port overflowed both
++ * (EGR_QUEUE drops equal to TCP's retransmits; a 1G host behind a WiFi station got
++ * ~600 Mbit/s of a 2 Gbit/s stream, 10G -> 2.5G lost 17 k segments in 12 s). The deep
++ * group gives a slow port's queue 0x200 pages, the CPU port may hold 0x700 pages of
++ * backlog, and the system levels sit above both, so one slow port absorbs a burst and
++ * drops only at its own limit. No pause is involved: on the shared CPU link it held
++ * every port back for one slow one (10G downloads fell from 7.0 to 4.2 Gbit/s; with
++ * these levels still 6.6-6.8, for half the retransmits at the same slow-port rate).
++ *
++ * A queue's limit applies only while its ingress port is congested (REF_RXCNGST in
++ * FC_PORT_EGR_DROP_CTRL, set on every port), so traffic from the CPU link queues until
++ * the system LO level. That level, not the group, bounds a slow port's burst: at 0xa00
++ * pages TCP over the MoCA port (4 ms round trip, ~1.2 MB in flight at 2.5 Gbit/s) lost
++ * segments at 2.0 Gbit/s. 0xd00 carries it at line rate; 0xf00 is too close to the
++ * 0xfe0 DROP_ALL level and drops on receive. A LAN port's pause also starts at the
++ * system LO level, so the slow-port UDP overload stays lossless with a pausing sender.
++ */
++#define RTL930X_FC_GRP_DEEP_EGR			1
++#define RTL930X_FC_GRP_CPU_IGR			3
++
++static void rtldsa_930x_buffer_init(struct otto_dsa_priv *priv)
++{
++	int cpu = priv->r->cpu_port;
++
++	for (int q = 0; q < RTL930X_FC_QUEUES; q++)
++		regmap_write(priv->map, RTL930X_FC_Q_EGR_DROP_THR(q, RTL930X_FC_GRP_DEEP_EGR),
++			     RTL930X_FC_THR(0x200, 0x1c0));
++
++	regmap_write(priv->map, RTL930X_FC_IGR_PAUSE_HI(RTL930X_FC_GRP_CPU_IGR),
++		     RTL930X_FC_THR(0xa00, 0x9c0));
++	regmap_write(priv->map, RTL930X_FC_IGR_PAUSE_LO(RTL930X_FC_GRP_CPU_IGR),
++		     RTL930X_FC_THR(0x800, 0x7c0));
++	regmap_write(priv->map, RTL930X_FC_IGR_CNGST_HI(RTL930X_FC_GRP_CPU_IGR),
++		     RTL930X_FC_THR(0xa00, 0x9c0));
++	regmap_write(priv->map, RTL930X_FC_IGR_CNGST_LO(RTL930X_FC_GRP_CPU_IGR),
++		     RTL930X_FC_THR(0x800, 0x7c0));
++	regmap_update_bits(priv->map, RTL930X_FC_PORT_IGR_GRP(cpu),
++			   3 << RTL930X_FC_GRP_SHIFT(cpu),
++			   RTL930X_FC_GRP_CPU_IGR << RTL930X_FC_GRP_SHIFT(cpu));
++
++	regmap_write(priv->map, RTL930X_FC_GLB_PAUSE_HI, RTL930X_FC_THR(0xe00, 0xdc0));
++	regmap_write(priv->map, RTL930X_FC_GLB_PAUSE_LO, RTL930X_FC_THR(0xd00, 0xcc0));
++	regmap_write(priv->map, RTL930X_FC_GLB_CNGST_HI, RTL930X_FC_THR(0xe00, 0xdc0));
++	regmap_write(priv->map, RTL930X_FC_GLB_CNGST_LO, RTL930X_FC_THR(0xd00, 0xcc0));
++	regmap_write(priv->map, RTL930X_FC_JUMBO_PAUSE_HI, RTL930X_FC_THR(0xe00, 0xdc0));
++	regmap_write(priv->map, RTL930X_FC_JUMBO_PAUSE_LO, RTL930X_FC_THR(0xd00, 0xcc0));
++	regmap_write(priv->map, RTL930X_FC_JUMBO_CNGST_HI, RTL930X_FC_THR(0xe00, 0xdc0));
++	regmap_write(priv->map, RTL930X_FC_JUMBO_CNGST_LO, RTL930X_FC_THR(0xd00, 0xcc0));
++}
++
++/* At link up: a port slower than the CPU port's link gets the deep egress group. */
++void rtldsa_930x_port_buffer_speed(struct otto_dsa_priv *priv, int port, int speed)
++{
++	int grp = speed < SPEED_10000 ? RTL930X_FC_GRP_DEEP_EGR : 0;
++
++	if (port == priv->r->cpu_port)
++		return;
++	regmap_update_bits(priv->map, RTL930X_FC_PORT_EGR_DROP_GRP(port),
++			   3 << RTL930X_FC_GRP_SHIFT(port),
++			   grp << RTL930X_FC_GRP_SHIFT(port));
++}
+ #define RTL931X_QM_INTPRI2QID_CTRL		(0xA9D0)
+ 
+ #define RTL930X_FC_GLB_HI_THR			(0xD880)
+@@ -87,9 +177,6 @@
+ 
+ #define RTL930X_FC_PORT_EGR_DROP_CTRL(port)	(0xC380 + ((port) << 2))
+ #define RTL930X_FC_PORT_EGR_DROP_REF_RXCNGST	BIT(1)
+-#define RTL930X_FC_Q_EGR_DROP_THR(queue, set)	(0x791C + ((((queue) << 2) + (set)) << 2))
+-#define RTL930X_FC_Q_EGR_DROP_THR_ON_MASK	GENMASK(27, 16)
+-#define RTL930X_FC_Q_EGR_DROP_THR_SETS		4
+ #define RTL930X_SWRED_PORT_CTRL			(0x7A04)
+ #define RTL930X_SWRED_QUEUE_DROP_CTRL(queue, dp) \
+ 						(0x7A08 + ((queue) * 12) + ((dp) << 2))
+@@ -808,6 +895,8 @@ void otto_qos_930x_init(struct otto_dsa_priv *priv)
+ 
+ 	otto_qos_930x_set_scheduling_queue_weights(priv);
+ 	otto_qos_930x_set_fc_thresholds(priv);
++	/* the deep groups, and system levels above them (this board's, over the SDK's) */
++	rtldsa_930x_buffer_init(priv);
+ }
+ 
+ static void otto_qos_931x_set_group_selector(struct otto_dsa_priv *priv, int port, int group)
+diff --git a/dsa/otto_qos.h b/dsa/otto_qos.h
+index db96d9f..58097b9 100644
+--- a/dsa/otto_qos.h
++++ b/dsa/otto_qos.h
+@@ -43,6 +43,7 @@ int otto_qos_931x_red_set(struct otto_dsa_priv *priv, int port,
+ void otto_qos_930x_queue_drops_update(struct otto_dsa_priv *priv, int port);
+ void otto_qos_931x_queue_drops_update(struct otto_dsa_priv *priv, int port);
+ void otto_qos_queue_sched_reset(struct otto_dsa_priv *priv, int port);
++void rtldsa_930x_port_buffer_speed(struct otto_dsa_priv *priv, int port, int speed);
+ 
+ void otto_qos_setup(struct dsa_switch *ds);
+ int otto_qos_port_get_default_prio(struct dsa_switch *ds, int port);
+diff --git a/dsa/otto_tc.c b/dsa/otto_tc.c
+index 8c6fbba..8e78a9d 100644
+--- a/dsa/otto_tc.c
++++ b/dsa/otto_tc.c
+@@ -816,7 +816,7 @@ int otto_tc_930x_port_rate_police_add(struct dsa_switch *ds, int port,
+ 	struct otto_dsa_priv *priv = ds->priv;
+ 	u32 burst;
+ 	u64 rate;
+-	u32 addr;
++	u32 addr, rb;
+ 	int err;
+ 
+ 	/* rate has unit 16000 bit */
+@@ -862,9 +862,19 @@ int otto_tc_930x_port_rate_police_add(struct dsa_switch *ds, int port,
+ 		err = regmap_write(priv->map, addr + 4, burst);
+ 		if (err)
+ 			return err;
++		regmap_read(priv->map, addr + 4, &rb);
++		pr_info("rtl930x: port %d egress burst 0x%x -> 0x%x readback 0x%x\n", port, burst,
++			addr + 4, rb);
+ 	}
+ 
+-	return regmap_write(priv->map, addr, rate);
++	err = regmap_write(priv->map, addr, rate);
++	if (err)
++		return err;
++	regmap_read(priv->map, addr, &rb);
++	pr_info("rtl930x: port %d %s rate 0x%llx -> 0x%x readback 0x%x\n", port,
++		ingress ? "ingress" : "egress", rate, addr, rb);
++
++	return 0;
+ }
+ 
+ int otto_tc_930x_port_rate_police_del(struct dsa_switch *ds, int port,

@@ -1,0 +1,253 @@
+rtl83xx: the CPU port on an Ethernet link, its PVID and the inline tag
+
+On the CR1000A the CPU port (27) is a 10G Ethernet link to the PPE, not
+the SoC's internal port:
+
+  - The switch interrupt is optional (none is wired over SPI).
+  - Ports start in VLAN 0/1 untagged with learning and flooding enabled
+    (no SA/DA block, cleared for the CPU port too), fixed-link ports need
+    no phy-handle, the CPU port is a member of every user VLAN and its
+    MSTP state is forwarding; members egress untagged.
+  - The CPU port's PVID follows the bridge, starting at 1.
+  - Port 27 is designated the silicon CPU port so the switch inserts its
+    0x8899 inline tag; the designation is re-asserted at port enable, as
+    the setup write may not latch before the SerDes link is up, and stays
+    off under the 802.1Q tagger.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 4f59eed..d26b202 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -233,9 +233,24 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ 			priv->ports[i].pm = BIT_ULL(priv->r->cpu_port);
+ 			priv->r->traffic_set(priv, i, BIT_ULL(i));
+ 			otto_l2_port_sync_uc_lm(priv, i);
++			/* Initialize CIST (MSTI 0) to FORWARDING for all user ports.
++			 * Hardware default after reset is DISABLED; ingress frames from
++			 * clients are dropped at the MSTP check until this is set. */
++			if (priv->family_id == RTL9300_FAMILY_ID)
++				priv->r->stp_set(priv, 0, i, 3);
+ 		}
+ 	}
+ 	priv->r->traffic_set(priv, priv->r->cpu_port, BIT_ULL(priv->r->cpu_port));
++	/* CPU port MSTP state is also hardware-default DISABLED.  Set it to
++	 * FORWARDING so the switch actually egresses frames toward the host. */
++	if (priv->family_id == RTL9300_FAMILY_ID)
++		priv->r->stp_set(priv, 0, priv->r->cpu_port, 3);
++	/* Designate the silicon CPU port so the switch inserts the inline
++	 * Realtek CPU tag (EtherType from MAC_L2_CPU_TAG_ID_CTRL @ 0xc710,
++	 * default 0x8899) on egress.  bit0: 1=port27, 0=port28.  Re-asserted
++	 * in port_enable in case this write does not latch. */
++	if (priv->family_id == RTL9300_FAMILY_ID)
++		regmap_write(priv->map, 0xc70c, priv->r->cpu_port == 27 ? 0x1 : 0x0);
+ 	priv->r->print_matrix(priv);
+ 
+ 	otto_stats_init(priv);
+@@ -251,6 +266,23 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ 
+ 	priv->r->l2_learning_setup(priv);
+ 
++	/* The learning setup above sets SA/DA block for every user port; with
++	 * DABLK set, unknown unicast is not flooded to a port, and with SABLK
++	 * set its sources are never learned. Clear both for the ports this
++	 * switch forwards on; port_enable/port_disable keep a user port in
++	 * step. The CPU port is never enabled as a user port, so it is
++	 * cleared here only.
++	 */
++	if (priv->family_id == RTL9300_FAMILY_ID) {
++		u32 m = BIT(priv->r->cpu_port);
++
++		for (int i = 0; i < priv->r->cpu_port; i++)
++			if (priv->ports[i].phy || priv->ports[i].has_pcs)
++				m |= BIT(i);
++		regmap_clear_bits(priv->map, RTL930X_L2_PORT_SABLK_CTRL, m);
++		regmap_clear_bits(priv->map, RTL930X_L2_PORT_DABLK_CTRL, m);
++	}
++
+ 	otto_dsa_port_set_salrn(priv, priv->r->cpu_port, false);
+ 	ds->assisted_learning_on_cpu_port = true;
+ 
+@@ -274,13 +306,22 @@ static int otto_dsa_port_enable(struct dsa_switch *ds, int port, struct phy_devi
+ 	pr_debug("%s: %p %d", __func__, priv, port);
+ 	priv->ports[port].enable = true;
+ 
++	/* Re-assert the silicon CPU-port designation (MAC_L2_CPU_PORT_CTRL
++	 * @ 0xc70c bit0).  The one-shot write in otto_dsa_93xx_setup may not
++	 * latch if the CPU SerDes link is not up at setup time; port_enable
++	 * runs repeatedly during bring-up, so this keeps the wire tag on.
++	 * Under the 802.1Q tagger the inline tag must stay OFF. */
++	if (priv->family_id == RTL9300_FAMILY_ID &&
++	    priv->tag_proto != DSA_TAG_PROTO_RTL_OTTO_8021Q)
++		regmap_write(priv->map, 0xc70c, priv->r->cpu_port == 27 ? 0x1 : 0x0);
++
+ 	/* under the 802.1Q tagger the tag status must stay VLAN-table-driven */
+ 	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q)
+ 		regmap_write(priv->map, RTL930X_VLAN_PORT_TAG_CTRL(port), 0);
+ 	else if (priv->ports[port].qinq)
+ 		priv->r->vlan_port_qinq_set(priv, port, true);
+ 	else
+-		priv->r->vlan_port_keep_tag_set(priv, port, 0, 1);
++		priv->r->vlan_port_keep_tag_set(priv, port, 0, 0);
+ 
+ 	if (dsa_is_cpu_port(ds, port))
+ 		return 0;
+@@ -291,6 +332,13 @@ static int otto_dsa_port_enable(struct dsa_switch *ds, int port, struct phy_devi
+ 	/* add all other ports in the same bridge to switch mask of port */
+ 	priv->r->traffic_set(priv, port, priv->ports[port].pm);
+ 
++	/* Unblock SA/DA for this port: hardware default is all-ports-blocked.
++	 * Clear the bit to allow unknown-source learning and unknown-dest flooding. */
++	if (priv->family_id == RTL9300_FAMILY_ID) {
++		regmap_clear_bits(priv->map, RTL930X_L2_PORT_SABLK_CTRL, BIT(port));
++		regmap_clear_bits(priv->map, RTL930X_L2_PORT_DABLK_CTRL, BIT(port));
++	}
++
+ 	return 0;
+ }
+ 
+@@ -310,6 +358,12 @@ static void otto_dsa_port_disable(struct dsa_switch *ds, int port)
+ 	/* remove all other ports from switch mask of port */
+ 	priv->r->traffic_set(priv, port, 0);
+ 
++	/* Re-block SA/DA on this port now that it is disabled. */
++	if (priv->family_id == RTL9300_FAMILY_ID) {
++		regmap_set_bits(priv->map, RTL930X_L2_PORT_SABLK_CTRL, BIT(port));
++		regmap_set_bits(priv->map, RTL930X_L2_PORT_DABLK_CTRL, BIT(port));
++	}
++
+ 	priv->ports[port].enable = false;
+ }
+ 
+@@ -387,13 +441,13 @@ static void otto_dsa_93xx_set_tag_sts(struct dsa_switch *ds, bool internal)
+ 		if (internal)
+ 			regmap_write(priv->map, RTL930X_VLAN_PORT_TAG_CTRL(dp->index), 0);
+ 		else
+-			priv->r->vlan_port_keep_tag_set(priv, dp->index, 0, 1);
++			priv->r->vlan_port_keep_tag_set(priv, dp->index, 0, 0);
+ 	}
+ 
+ 	if (internal)
+ 		regmap_write(priv->map, RTL930X_VLAN_PORT_TAG_CTRL(priv->r->cpu_port), 0);
+ 	else
+-		priv->r->vlan_port_keep_tag_set(priv, priv->r->cpu_port, 0, 1);
++		priv->r->vlan_port_keep_tag_set(priv, priv->r->cpu_port, 0, 0);
+ }
+ 
+ static int otto_dsa_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
+@@ -1104,8 +1158,9 @@ static int otto_dsa_ports_probe(struct otto_dsa_priv *priv)
+ 		priv->ports[pn].has_pcs = fwnode_property_present(of_fwnode_handle(dn),
+ 								  "pcs-handle");
+ 		if (pn != priv->r->cpu_port && !priv->ports[pn].phy && !priv->ports[pn].has_pcs) {
+-			dev_err(priv->dev, "Port node %d has neither pcs-handle nor phy-handle\n", pn);
+-			continue;
++			if (!of_get_child_by_name(dn, "fixed-link"))
++				dev_warn(priv->dev, "Port %d: no pcs-handle, phy-handle or fixed-link\n", pn);
++			/* fixed-link ports proceed: .phy stays false, has_pcs stays false */
+ 		}
+ 
+ 		priv->ports[pn].leds_on_this_port = 0;
+@@ -1238,15 +1293,17 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
+ 		regmap_write(priv->map, priv->r->imr_port_link_sts_chg + i * 4, mask);
+ 	}
+ 
+-	priv->link_state_irq = platform_get_irq(pdev, 0);
+-	pr_info("LINK state irq: %d\n", priv->link_state_irq);
+-	err = request_irq(priv->link_state_irq, otto_dsa_switch_irq,
+-			  IRQF_SHARED, "rtldsa-link-state", priv->ds);
+-	if (err) {
+-		dev_err(dev, "Error setting up switch interrupt.\n");
+-		/* Need to free allocated switch here */
++	priv->link_state_irq = platform_get_irq_optional(pdev, 0);
++	if (priv->link_state_irq < 0) {
++		dev_dbg(dev, "No switch interrupt defined, using polling\n");
++		priv->link_state_irq = 0;
+ 	} else {
+-		priv->link_state_irq_requested = true;
++		err = request_irq(priv->link_state_irq, otto_dsa_switch_irq,
++				  IRQF_SHARED, "rtldsa-link-state", priv->ds);
++		if (err)
++			dev_warn(dev, "Failed to request switch interrupt: %d\n", err);
++		else
++			priv->link_state_irq_requested = true;
+ 	}
+ 
+ 	/* Enable the global interrupt mask where one exists. */
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index 61e002c..99de744 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -8,6 +8,7 @@
+ #include "otto_dsa.h"
+ #include "otto_vlan.h"
+ #include "otto_stp.h"
++#include <linux/dsa/8021q.h>
+ 
+ /* VLAN register definitions private to this translation unit. */
+ #define RTL838X_VLAN_PROFILE(idx)		(0x3A88 + ((idx) << 2))
+@@ -188,6 +189,25 @@ void otto_vlan_setup(struct otto_dsa_priv *priv)
+ 	}
+ 	priv->r->vlan_set_tagged(0, &info);
+ 
++	/* Mark all ports as untagged-egress for VLAN 0.  The UNTAG table
++	 * (TBL_2) defaults to all-zero (all ports tagged), so without this
++	 * RTL9303 inserts a 802.1Q VLAN 0 tag on egress to user ports and
++	 * on the CPU port -- end devices and the CPU interface discard it. */
++	priv->r->vlan_set_untagged(0, info.member_ports);
++
++	/* SPI/external-CPU mode: the RTL930x CPU port is a plain Ethernet link
++	 * with no CPU-tag mechanism.  vlan_set_tagged() above cleared TBL_0 for
++	 * VLANs 1-4095 but left TBL_2 (the UNTAG table) untouched, so stale state
++	 * (e.g. left set by an earlier bring-up) causes CPU-bound frames to carry an
++	 * 802.1Q VLAN 1 tag that the ARP/IP stack cannot process.  Pre-configure
++	 * VLAN 1 with all ports as UNTAGGED members to fix both user-port egress
++	 * (no tag to USB NIC clients) and CPU-port egress (no tag to the conduit). */
++	priv->r->vlan_set_tagged(1, &info);
++	priv->r->vlan_set_untagged(1, info.member_ports);
++
++	/* Bridge does not call vlan_add with PVID for the CPU port, so set it here */
++	otto_vlan_port_pvid_set(priv, priv->r->cpu_port, 1);
++
+ 	/* Set forwarding action based on inner VLAN tag */
+ 	for (int i = 0; i < priv->r->cpu_port; i++)
+ 		priv->r->vlan_fwd_on_inner(priv, i, true);
+@@ -1063,12 +1083,16 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 	 * of now no such logic is in place. So for the CPU port keep the fixed
+ 	 * PVID=0 from initial setup in place and ignore all subsequent settings.
+ 	 */
+-	if (port != priv->r->cpu_port) {
+-		if (vlan->flags & BRIDGE_VLAN_INFO_PVID)
++	if (vlan->flags & BRIDGE_VLAN_INFO_PVID) {
++		/* The bridge replays its default_pvid VLAN on every join even
++		 * when VLAN-unaware; do not let it steal the port's tag_8021q
++		 * PVID while the 802.1Q tagger is active.
++		 */
++		if (!(vid_is_dsa_8021q(priv->ports[port].pvid) &&
++		      !vid_is_dsa_8021q(vlan->vid)))
+ 			otto_vlan_port_pvid_set(priv, port, vlan->vid);
+-		else if (priv->ports[port].pvid == vlan->vid)
+-			otto_vlan_port_pvid_set(priv, port, 0);
+-	}
++	} else if (priv->ports[port].pvid == vlan->vid)
++		otto_vlan_port_pvid_set(priv, port, 0);
+ 
+ 	/* Get port memberships of this vlan */
+ 	priv->r->vlan_tables_read(vlan->vid, &info);
+@@ -1085,10 +1109,13 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 	info.untagged_ports &= info.member_ports;
+ 
+ 	info.member_ports |= BIT_ULL(port);
+-	if (vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED)
+-		info.untagged_ports |= BIT_ULL(port);
+-	else
+-		info.untagged_ports &= ~BIT_ULL(port);
++	if (port != priv->r->cpu_port)
++		info.member_ports |= BIT_ULL(priv->r->cpu_port);
++	/* External-SPI mode: the CPU port is a plain Ethernet link with no
++	 * CPU-tag mechanism, so every member port must egress untagged or the
++	 * attached device receives 802.1Q-tagged frames it never asked for.
++	 */
++	info.untagged_ports = info.member_ports;
+ 
+ 	priv->r->vlan_set_untagged(vlan->vid, info.untagged_ports);
+ 	pr_debug("Untagged ports, VLAN %d: %llx\n", vlan->vid, info.untagged_ports);

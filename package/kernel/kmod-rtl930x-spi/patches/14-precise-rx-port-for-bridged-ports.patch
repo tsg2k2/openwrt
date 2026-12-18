@@ -1,0 +1,131 @@
+rtl_otto: precise RX port for bridged ports under the 802.1Q tagger
+
+A bridged port's frames reached the host in the bridge's tag_8021q VID,
+so the tagger could not tell lan1 from lan2: Linux learned every LAN host
+on the first bridged port, port counters and selftests went to the wrong
+port, and a BPDU could not be traced to its port.
+
+Give each user port its own tag_8021q VID as outer PVID (forwarding uses
+the inner 802.1Q VID only) and turn on egress VLAN conversion on the CPU
+port, with one entry per bridge VID that copies the outer VID into the
+802.1Q tag. Switching and learning stay in the bridge VID; only the copy
+toward the host changes. The conversion entry keys on the egress port on
+the RTL9300 (tested: an ingress-port key never matched), which is why the
+port identity travels in the outer PVID.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 0b5d8d2..6002f66 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -215,6 +215,52 @@ static int otto_dsa_83xx_setup(struct dsa_switch *ds)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++#define RTL930X_VLAN_EVC_CTRL(p)	(0xD010 + ((p) << 2))
++#define RTL930X_VLAN_EVC_EN		BIT(2)
++
++/* A field of an egress VLAN conversion entry: 192 bits, the first data word
++ * holding bits 191..160.
++ */
++static void otto_dsa_930x_evc_field(u32 *e, unsigned int lsp, unsigned int len, u32 val)
++{
++	for (unsigned int i = 0; i < len; i++, lsp++) {
++		u32 bit = BIT(lsp % 32);
++
++		if (val & BIT(i))
++			e[5 - lsp / 32] |= bit;
++		else
++			e[5 - lsp / 32] &= ~bit;
++	}
++}
++
++/* Bridged ports share their bridge's tag_8021q VID, so a frame they send to
++ * the host would not say which port it came from. Each user port's outer
++ * PVID holds its own tag_8021q VID instead (forwarding uses the inner, 802.1Q
++ * VID only), and egress VLAN conversion on the CPU port copies it into the
++ * 802.1Q tag of a frame in a bridge VID: the tagger then finds the port it
++ * came in on. The entry's port is the egress port on the RTL9300, not the
++ * ingress port, hence one entry per bridge VID rather than per port.
++ */
++static void otto_dsa_930x_evc_setup(struct otto_dsa_priv *priv)
++{
++	for (int b = 1; b <= DSA_TAG_8021Q_MAX_NUM_BRIDGES; b++) {
++		u32 e[6] = {};
++
++		otto_dsa_930x_evc_field(e, 191, 1, 1);			/* VALID */
++		otto_dsa_930x_evc_field(e, 184, 6, priv->r->cpu_port);	/* PORT_ID */
++		otto_dsa_930x_evc_field(e, 152, 12, dsa_tag_8021q_bridge_vid(b)); /* INT_IVID */
++		otto_dsa_930x_evc_field(e, 119, 1, 1);			/* BMSK_PORT_TYPE */
++		otto_dsa_930x_evc_field(e, 113, 6, 0x3f);		/* BMSK_PORT_ID */
++		otto_dsa_930x_evc_field(e, 81, 12, 0xfff);		/* BMSK_INT_IVID */
++		otto_dsa_930x_evc_field(e, 14, 2, 3);			/* IVID: copy from outer */
++		otto_table_write(RTL9300_TBL_VLAN_EGR_CNVT, b - 1, &e);
++	}
++	regmap_set_bits(priv->map, RTL930X_VLAN_EVC_CTRL(priv->r->cpu_port),
++			RTL930X_VLAN_EVC_EN);
++}
++#endif
++
+ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ {
+ 	struct otto_dsa_priv *priv = ds->priv;
+@@ -226,6 +272,10 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ 	 * is reserved and would collide with the first standalone VID.
+ 	 */
+ 	ds->max_num_bridges = DSA_TAG_8021Q_MAX_NUM_BRIDGES;
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (priv->family_id == RTL9300_FAMILY_ID)
++		otto_dsa_930x_evc_setup(priv);
++#endif
+ 
+ 	/* Disable all ports except CPU port */
+ 	for (int i = 0; i < ds->num_ports; i++)
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index 37270c4..8ea8913 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -174,8 +174,17 @@ void rtldsa_commit_pvid(struct dsa_switch *ds, int port)
+ 	if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port)) && p->pvid_bridge) {
+ 		otto_vlan_port_pvid_set(priv, port, p->pvid_bridge);
+ 	} else if (p->pvid_8021q) {
++		u16 outer = p->pvid_8021q;
++
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++		/* the port's own VID, copied into the tag toward the host when the
++		 * port is bridged: see otto_dsa_930x_evc_setup()
++		 */
++		if (priv->family_id == RTL9300_FAMILY_ID)
++			outer = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
++#endif
+ 		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_INNER, p->pvid_8021q);
+-		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, p->pvid_8021q);
++		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, outer);
+ 		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_INNER, PBVLAN_MODE_ALL_PKT);
+ 		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_OUTER, PBVLAN_MODE_ALL_PKT);
+ 		p->pvid = p->pvid_8021q;
+diff --git a/include/linux/soc/realtek/otto_table.h b/include/linux/soc/realtek/otto_table.h
+index 1ac3de9..5eeade1 100644
+--- a/include/linux/soc/realtek/otto_table.h
++++ b/include/linux/soc/realtek/otto_table.h
+@@ -105,6 +105,7 @@ enum otto_table_id {
+ 
+ 	RTL9300_TBL_UNTAG,
+ 	RTL9300_TBL_L3_EGR_INTF_MAC,
++	RTL9300_TBL_VLAN_EGR_CNVT,
+ 
+ 	RTL9310_TBL_L2_UC,
+ 	RTL9310_TBL_FT_L2_HASH_FMT0_0,
+diff --git a/otto_table.c b/otto_table.c
+index b99e2dc..0e2432a 100644
+--- a/otto_table.c
++++ b/otto_table.c
+@@ -217,6 +217,7 @@ static const struct otto_table_map otto_table_maps[OTTO_TBL_COUNT] = {
+ 
+ 	TBL_MAP(RTL9300_TBL_UNTAG, OTTO_REG_9300_2, 0, 1, 4096, 0),
+ 	TBL_MAP(RTL9300_TBL_L3_EGR_INTF_MAC, OTTO_REG_9300_2, 2, 2, 2112, 0),
++	TBL_MAP(RTL9300_TBL_VLAN_EGR_CNVT, OTTO_REG_9300_2, 1, 6, 512, 0),
+ 
+ 	TBL_MAP(RTL9310_TBL_L2_UC, OTTO_REG_9310_0, 0, 4, 32768, 0),
+ 	TBL_MAP(RTL9310_TBL_FT_L2_HASH_FMT0_0, OTTO_REG_9310_0, 0, 4, 32768, 0),

@@ -1,0 +1,132 @@
+rtl930x: EEE that works, on by default
+
+  - The disable path cleared nothing (a zero mask): the per-rate EEE bits
+    are masked now.
+  - mac_config zeroes the force-mode register, so the MAC EEE state is
+    re-applied at every 93xx link-up, from what the PHY negotiated.
+  - EEE defaults to on, once per EEE-capable PHY port (an ethtool
+    --set-eee override survives ifdown/ifup); setting it is per port, not
+    the global init_eee() that forced it on fixed SerDes links (MoCA).
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 727c580..512928f 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -339,6 +339,26 @@ static int otto_dsa_port_enable(struct dsa_switch *ds, int port, struct phy_devi
+ 		regmap_clear_bits(priv->map, RTL930X_L2_PORT_DABLK_CTRL, BIT(port));
+ 	}
+ 
++	/* EEE defaults to on for EEE-capable PHY ports. Done
++	 * once per port so an ethtool --set-eee override is not undone by a
++	 * later ifdown/ifup cycle. The MAC side only enters LPI once the
++	 * PHY has actually negotiated EEE (see phylink_mac_link_up). The
++	 * AQR113C 10G port needs its system-interface EEE enabled too,
++	 * which the aquantia PHY driver handles for USXGMII. */
++	if (phydev && !priv->ports[port].eee_defaulted &&
++	    !linkmode_empty(phydev->supported_eee)) {
++		struct ethtool_keee e = {};
++
++		e.eee_enabled = true;
++		e.tx_lpi_enabled = true;
++
++		priv->r->mac_set_eee(priv, port, true);
++		if (phy_ethtool_set_eee(phydev, &e))
++			pr_warn("%s: port %d: EEE advertisement failed\n",
++				__func__, port);
++		priv->ports[port].eee_defaulted = true;
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index e7d3665..014d823 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -138,6 +138,7 @@ struct psample_group;
+ struct otto_dsa_port {
+ 	bool enable:1;
+ 	bool phy:1;
++	bool eee_defaulted:1;
+ 	bool isolated:1;
+ 	bool qinq:1;
+ 	bool bridged:1;
+diff --git a/dsa/otto_mac.c b/dsa/otto_mac.c
+index 6754b3f..9b69215 100644
+--- a/dsa/otto_mac.c
++++ b/dsa/otto_mac.c
+@@ -77,8 +77,6 @@
+ 
+ #define RTL930X_MAC_FORCE_MODE_CTRL		(0xCA1C)
+ 
+-#define RTL930X_EEE_CTRL(p)			(0x3274 + ((p) << 6))
+-
+ #define RTL930X_SMI_MAC_TYPE_CTRL		0xca04
+ #define RTL930X_SMI_MAC_TYPE_P0_23(pn)		(GENMASK(1, 0) << (((pn) / 4) * 2))
+ #define RTL930X_SMI_MAC_TYPE_P24_27(pn)		(GENMASK(2, 0) << (((pn) - 24) * 3 + 12))
+@@ -635,6 +633,20 @@ static void otto_mac_93xx_phylink_link_up(struct phylink_config *config,
+ 	if (rx_pause)
+ 		mcr |= cfg->rx_pause_mask;
+ 
++	/* mac_config zeroes the force-mode register, so the MAC EEE state
++	 * cannot be set-and-forget: re-apply it on every link event, gated on
++	 * what the PHY actually negotiated.
++	 */
++	if (priv->family_id == RTL9300_FAMILY_ID) {
++		bool lpi = priv->ports[port].eee_enabled &&
++			   phydev && phydev->enable_tx_lpi;
++
++		mcr &= ~RTL930X_MAC_FORCE_EEE_MASK;
++		if (lpi)
++			mcr |= RTL930X_MAC_FORCE_EEE_MASK;
++		regmap_write(priv->map, RTL930X_EEE_CTRL(port), lpi ? 0x3 : 0x0);
++	}
++
+ 	if (!keep_forced && !dynamic_phy) {
+ 		if (!priv->ports[port].phy)
+ 			otto_mac_link_state_source_set(priv, port,
+@@ -775,25 +787,16 @@ int otto_mac_set_eee(struct dsa_switch *ds, int port, struct ethtool_keee *e)
+ 	scoped_guard(mutex, &priv->reg_mutex) {
+ 		priv->ports[port].eee_tx_lpi = e->tx_lpi_enabled;
+ 
+-		if (e->eee_enabled && !priv->eee_enabled) {
+-			pr_info("Globally enabling EEE\n");
+-			if (priv->r->mac_init_eee)
+-				priv->r->mac_init_eee(priv, true);
+-
+-			for (int i = 0; i < priv->r->cpu_port; i++) {
+-				if (priv->ports[i].phy)
+-					priv->r->mac_set_eee(priv, i, true);
+-			}
+-			priv->eee_enabled = true;
+-		}
+-
++		/* Per-port only: enabling it on the first request for every
++		 * port with a PHY would force the MAC EEE state on fixed
++		 * SerDes links whose partner never negotiates LPI.
++		 */
+ 		priv->r->mac_set_eee(priv, port, e->eee_enabled);
++		priv->eee_enabled = true;
+ 	}
+ 
+-	if (e->eee_enabled)
+-		pr_info("Enabled EEE for port %d\n", port);
+-	else
+-		pr_info("Disabled EEE for port %d\n", port);
++	pr_info("%s EEE for port %d\n",
++		e->eee_enabled ? "Enabled" : "Disabled", port);
+ 
+ 	return 0;
+ }
+diff --git a/dsa/otto_mac.h b/dsa/otto_mac.h
+index 2ab1add..c929f99 100644
+--- a/dsa/otto_mac.h
++++ b/dsa/otto_mac.h
+@@ -152,4 +152,6 @@ int otto_mac_set_eee(struct dsa_switch *ds, int port, struct ethtool_keee *e);
+ extern const struct phylink_mac_ops otto_mac_83xx_phylink_ops;
+ extern const struct phylink_mac_ops otto_mac_93xx_phylink_ops;
+ 
++#define RTL930X_EEE_CTRL(p)			(0x3274 + ((p) << 6))
++
+ #endif /* _OTTO_MAC_H */

@@ -1,0 +1,393 @@
+pcs, serdes mdio, otto_table: build the RTL-Otto PCS for an RTL9303 on SPI
+
+The RTL-Otto PCS, the SerDes MDIO bus and the table helpers are taken from
+the realtek target and linked into this package's modules:
+
+  - The SerDes MDIO and PCS platform drivers are registered by the
+    rtl930x-spi module init, ahead of the SPI probe that spawns their
+    devices; otto_table gets a real module_init and MODULE_LICENSE.
+  - For a kernel without linux/phy/phy-common-props.h or the scoped fwnode
+    child iterator, the lane polarity resolves to "normal" (no CR1000A lane
+    is inverted).
+  - Per-lane board quirks from the SerDes node: "realtek,skip-rx-calibration"
+    skips the loopback RX calibration (on the CR1000A only the 10G AQR lane
+    tolerates it; elsewhere it reports a symbol error rate too high and
+    wedges RX), "realtek,sds-regs-override" (<page reg mask value>
+    quadruplets, applied after every mode setup) sets lane registers the
+    generic bring-up cannot know (forced RX signal detect on a fixed link,
+    fiber media select), and "realtek,hisgmii" runs a 2500BASE-X lane as
+    HSGMII (mode 0x12 instead of 0x16; same line rate, analog setup and
+    PLL), which the MoCA PHY needs, without a phy_interface_t of its own.
+  - A 1000/2500BASE-X lane whose clause-37 handshake never completed (a warm
+    reboot reinitializes the lane while the PHY's SerDes runs the previous
+    session) stays RX-dead behind a copper link that phylink reports up. Its
+    sync is checked after every link-up: first the lane autoneg restarts,
+    then the whole mode-change sequence runs again, then it is reported.
+
+---
+diff --git a/mdio-realtek-otto-serdes.c b/mdio-realtek-otto-serdes.c
+index 7832f8b..d77e3c4 100644
+--- a/mdio-realtek-otto-serdes.c
++++ b/mdio-realtek-otto-serdes.c
+@@ -685,7 +685,12 @@ static struct platform_driver rtsds_mdio_driver = {
+ 	},
+ 	.probe = rtsds_probe,
+ };
+-module_platform_driver(rtsds_mdio_driver);
++/*
++ * Linked into rtl930x-spi.ko: its module init registers this platform
++ * driver before the SPI probe spawns the child mdio-serdes device, so the
++ * SerDes bus is available synchronously during the SPI probe.
++ */
++struct platform_driver *rtl930x_serdes_mdio_driver = &rtsds_mdio_driver;
+ 
+ MODULE_AUTHOR("Markus Stockhausen <markus.stockhausen@gmx.de>");
+ MODULE_DESCRIPTION("Realtek Otto SerDes MDIO bus");
+diff --git a/otto_table.c b/otto_table.c
+index 72d4ad3..b99e2dc 100644
+--- a/otto_table.c
++++ b/otto_table.c
+@@ -377,7 +377,7 @@ static struct platform_driver otto_table_driver = {
+ 		.suppress_bind_attrs = true,
+ 	},
+ };
+-builtin_platform_driver(otto_table_driver);
++module_platform_driver(otto_table_driver);
+ 
+ static int otto_table_id_to_handle(enum otto_table_id id)
+ {
+@@ -715,3 +715,6 @@ int otto_table_l2_query(enum otto_table_id id, int idx, void *buf,
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(otto_table_l2_query);
++
++MODULE_DESCRIPTION("Realtek Otto switch table accessor");
++MODULE_LICENSE("GPL");
+diff --git a/pcs-rtl-otto.c b/pcs-rtl-otto.c
+index 80b01c3..2325b33 100644
+--- a/pcs-rtl-otto.c
++++ b/pcs-rtl-otto.c
+@@ -16,6 +16,41 @@
+ #include <linux/regmap.h>
+ #include <linux/workqueue.h>
+ 
++#include "rtpcs_spi.h"
++
++/*
++ * Compat for kernel 6.12: linux/phy/phy-common-props.h (manual lane-polarity
++ * lookup) and the scoped fwnode child iterator do not exist yet.  No board
++ * DT here uses lane-polarity inversion, so the lookups resolve to "normal".
++ */
++#ifndef PHY_POL_NORMAL
++#define PHY_POL_NORMAL	0
++#define PHY_POL_INVERT	1
++
++static inline int phy_get_manual_rx_polarity(struct fwnode_handle *fwnode,
++					     const char *mode_name,
++					     unsigned int *val)
++{
++	*val = PHY_POL_NORMAL;
++	return 0;
++}
++
++static inline int phy_get_manual_tx_polarity(struct fwnode_handle *fwnode,
++					     const char *mode_name,
++					     unsigned int *val)
++{
++	*val = PHY_POL_NORMAL;
++	return 0;
++}
++#endif /* PHY_POL_NORMAL */
++
++#ifndef fwnode_for_each_child_node_scoped
++#define fwnode_for_each_child_node_scoped(fwnode, child)		\
++	for (struct fwnode_handle *child __free(fwnode_handle) =	\
++		fwnode_get_next_child_node(fwnode, NULL);		\
++	     child; child = fwnode_get_next_child_node(fwnode, child))
++#endif
++
+ #define RTPCS_SDS_CNT				14
+ #define RTPCS_MAX_LINKS_PER_SDS			8
+ #define RTPCS_930X_RXCAL_START_MS		200
+@@ -98,6 +133,7 @@
+ #define RTPCS_93XX_SDS_MODE_QSGMII		0x06
+ #define RTPCS_93XX_SDS_MODE_USXGMII		0x0d
+ #define RTPCS_93XX_SDS_MODE_XSGMII		0x10
++#define RTPCS_93XX_SDS_MODE_HISGMII		0x12
+ #define RTPCS_93XX_SDS_MODE_2500BASEX		0x16
+ #define RTPCS_93XX_SDS_MODE_10GBASER		0x1a
+ #define RTPCS_93XX_SDS_MODE_OFF			0x1f
+@@ -669,6 +705,12 @@ struct rtpcs_serdes {
+ 	u8 id;
+ 	u8 num_of_links;
+ 	bool first_start;
++	bool skip_rx_cali;	/* board quirk: skip the loopback RX-cal on this lane */
++	bool hisgmii;		/* 2.5G lane runs HSGMII, not clause-37 2500BASE-X */
++	const u32 *fwnode_overrides;	/* <page reg mask value> quadruplets */
++	int n_fwnode_overrides;
++	struct delayed_work heal_work;	/* post-link-up lane sync check */
++	int heal_kicks;
+ 	struct delayed_work cali_work;
+ 	enum rtpcs_rx_phase rx_phase;
+ 	u8 rxcal_tries;
+@@ -1104,6 +1146,8 @@ static int rtpcs_sds_set_swcore_mode(struct rtpcs_serdes *sds, enum rtpcs_sds_mo
+ 		return -EINVAL;
+ 
+ 	val = cfg->sds_hw_mode_vals[hw_mode];
++	if (sds->hisgmii && hw_mode == RTPCS_SDS_MODE_2500BASEX)
++		val = RTPCS_93XX_SDS_MODE_HISGMII;
+ 	if (val < 0)
+ 		return -EOPNOTSUPP;
+ 
+@@ -1906,6 +1950,8 @@ static int rtpcs_93xx_sds_set_mode_override(struct rtpcs_serdes *sds, enum rtpcs
+ 		return -EINVAL;
+ 
+ 	raw = sds->ctrl->cfg->sds_hw_mode_vals[hw_mode];
++	if (sds->hisgmii && hw_mode == RTPCS_SDS_MODE_2500BASEX)
++		raw = RTPCS_93XX_SDS_MODE_HISGMII;
+ 	if (raw < 0)
+ 		return -EOPNOTSUPP;
+ 
+@@ -3627,6 +3673,8 @@ static int rtpcs_930x_sds_post_config(struct rtpcs_serdes *sds, enum rtpcs_sds_m
+ 	    hw_mode != RTPCS_SDS_MODE_XSGMII &&
+ 	    hw_mode != RTPCS_SDS_MODE_USXGMII)
+ 		return 0;
++	if (sds->skip_rx_cali)
++		return 0;
+ 
+ 	WRITE_ONCE(sds->rx_phase, RTPCS_RX_PHASE_CALIBRATION);
+ 	rtpcs_930x_sds_rxcal_init(sds, hw_mode);
+@@ -5069,6 +5117,147 @@ static int rtpcs_sds_reconfigure_attachment(struct rtpcs_serdes *sds)
+ 	return ret < 0 ? ret : power_ret;
+ }
+ 
++/*
++ * Optional per-lane register overrides from the firmware node:
++ * "realtek,sds-regs-override" = <page reg mask value> quadruplets, applied
++ * after every SerDes mode setup.  Lets a board correct lane registers the
++ * generic bring-up cannot know about (e.g. a fixed MAC-to-MAC link partner
++ * that needs forced RX signal-detect, or fiber media-type selects) without
++ * code changes.
++ */
++static int rtpcs_sds_parse_fwnode_overrides(struct device *dev,
++					    struct rtpcs_serdes *sds)
++{
++	int count;
++	u32 *vals;
++	int ret;
++
++	count = fwnode_property_count_u32(sds->fwnode, "realtek,sds-regs-override");
++	if (count <= 0)
++		return 0;
++
++	if (count % 4)
++		return dev_err_probe(dev, -EINVAL,
++				     "sds%u: malformed realtek,sds-regs-override\n",
++				     sds->id);
++
++	vals = devm_kcalloc(dev, count, sizeof(*vals), GFP_KERNEL);
++	if (!vals)
++		return -ENOMEM;
++
++	ret = fwnode_property_read_u32_array(sds->fwnode,
++					     "realtek,sds-regs-override", vals, count);
++	if (ret)
++		return ret;
++
++	sds->fwnode_overrides = vals;
++	sds->n_fwnode_overrides = count / 4;
++
++	return 0;
++}
++
++static void rtpcs_sds_apply_fwnode_overrides(struct rtpcs_serdes *sds)
++{
++	for (int i = 0; i < sds->n_fwnode_overrides; i++) {
++		const u32 *o = &sds->fwnode_overrides[i * 4];
++		u16 mask = o[2], val = o[3] & mask;
++
++		if (mask == 0xffff) {
++			rtpcs_sds_write(sds, o[0], o[1], val);
++		} else {
++			int cur = rtpcs_sds_read(sds, o[0], o[1]);
++
++			if (cur < 0)
++				continue;
++			rtpcs_sds_write(sds, o[0], o[1], ((u16)cur & ~mask) | val);
++		}
++	}
++}
++
++/*
++ * Outband self-heal.  phylink takes the link state of PHY-driven ports from
++ * the copper side, so a 1000/2500base-x lane whose clause-37 handshake never
++ * completed (a warm reboot reinitializes the lane while the attached PHY's
++ * SerDes still runs the previous session) stays silently RX-dead: the port
++ * shows link, the lane never reaches sync, nothing forwards.  Verify the
++ * lane shortly after every link-up and kick it back into sync if needed:
++ * first by restarting the lane autoneg, then by re-running the full lane
++ * setup.
++ */
++#define RTPCS_HEAL_DELAY_MS	2000
++#define RTPCS_HEAL_MAX_KICKS	3
++
++static void rtpcs_sds_heal_work(struct work_struct *work)
++{
++	struct rtpcs_serdes *sds = container_of(to_delayed_work(work),
++						struct rtpcs_serdes, heal_work);
++	struct rtpcs_ctrl *ctrl = sds->ctrl;
++	int bmsr;
++
++	mutex_lock(&ctrl->lock);
++
++	/* the link-status bit latches low; read twice for the live state */
++	rtpcs_sds_read(sds, 0x02, MII_BMSR);
++	bmsr = rtpcs_sds_read(sds, 0x02, MII_BMSR);
++	if (bmsr < 0)
++		goto out;
++
++	if (bmsr & BMSR_LSTATUS) {
++		if (sds->heal_kicks)
++			dev_info(ctrl->dev, "SerDes %u lane synced after %d kick(s)\n",
++				 sds->id, sds->heal_kicks);
++		goto out;
++	}
++
++	if (sds->heal_kicks < 2) {
++		dev_warn(ctrl->dev,
++			 "SerDes %u link up but lane unsynced (BMSR 0x%04x), restarting lane AN\n",
++			 sds->id, bmsr);
++		sds->ops->restart_autoneg(sds);
++	} else if (sds->heal_kicks < RTPCS_HEAL_MAX_KICKS) {
++		dev_warn(ctrl->dev, "SerDes %u still unsynced, re-running lane setup\n",
++			 sds->id);
++		/* the mode-change sequence of rtpcs_pcs_config() */
++		sds->ops->deactivate(sds);
++		sds->ops->config_hw_mode(sds, sds->hw_mode);
++		if (sds->ops->config_attachment)
++			sds->ops->config_attachment(sds, sds->attachment, sds->hw_mode);
++		sds->ops->set_hw_mode(sds, sds->hw_mode, sds->usxgmii_submode);
++		sds->ops->activate(sds);
++		if (sds->ops->post_config)
++			sds->ops->post_config(sds, sds->hw_mode);
++		rtpcs_sds_apply_fwnode_overrides(sds);
++		sds->ops->restart_autoneg(sds);
++	} else {
++		dev_err(ctrl->dev,
++			"SerDes %u lane stuck unsynced (BMSR 0x%04x); a cold boot may be required\n",
++			sds->id, bmsr);
++		goto out;
++	}
++
++	sds->heal_kicks++;
++	mod_delayed_work(system_wq, &sds->heal_work,
++			 msecs_to_jiffies(RTPCS_HEAL_DELAY_MS));
++
++out:
++	mutex_unlock(&ctrl->lock);
++}
++
++static void rtpcs_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
++			      phy_interface_t interface, int speed, int duplex)
++{
++	struct rtpcs_link *link = rtpcs_phylink_pcs_to_link(pcs);
++	struct rtpcs_serdes *sds = link->sds;
++
++	if (sds->hw_mode != RTPCS_SDS_MODE_1000BASEX &&
++	    sds->hw_mode != RTPCS_SDS_MODE_2500BASEX)
++		return;
++
++	sds->heal_kicks = 0;
++	mod_delayed_work(system_wq, &sds->heal_work,
++			 msecs_to_jiffies(RTPCS_HEAL_DELAY_MS));
++}
++
+ static int rtpcs_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 			    phy_interface_t interface, const unsigned long *advertising,
+ 			    bool permit_pause_to_mac, const struct phylink_media *media)
+@@ -5176,6 +5365,13 @@ static int rtpcs_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 			dev_info(ctrl->dev, "SerDes %u configured for %s mode\n",
+ 				 sds->id, phy_modes(interface));
+ 		}
++
++		/* Board fwnode overrides have the final word over the generic
++		 * configuration (mode setup, autoneg and post-config alike). */
++		rtpcs_sds_apply_fwnode_overrides(sds);
++
++		dev_dbg(ctrl->dev, "SerDes %u configured: %s neg_mode %u\n",
++			sds->id, phy_modes(interface), neg_mode);
+ 	}
+ 	link->media_generation = media->generation;
+ 
+@@ -5234,6 +5430,14 @@ static void rtpcs_sds_put_fwnode(void *data)
+ 	fwnode_handle_put(sds->fwnode);
+ }
+ 
++static void rtpcs_cancel_heal_action(void *data)
++{
++	struct rtpcs_ctrl *ctrl = data;
++
++	for (int i = 0; i < ctrl->cfg->serdes_count; i++)
++		cancel_delayed_work_sync(&ctrl->serdes[i].heal_work);
++}
++
+ static struct rtpcs_serdes *rtpcs_find_serdes(struct rtpcs_ctrl *ctrl,
+ 					      struct fwnode_handle *fwnode)
+ {
+@@ -5400,6 +5604,7 @@ static int rtpcs_probe(struct platform_device *pdev)
+ 		sds->first_start = true;
+ 		sds->id = i;
+ 		sds->ops = ctrl->cfg->sds_ops;
++		INIT_DELAYED_WORK(&sds->heal_work, rtpcs_sds_heal_work);
+ 		for (int j = 0; j < RTPCS_MAX_LINKS_PER_SDS; j++)
+ 			sds->link_port[j] = -1;
+ 
+@@ -5408,6 +5613,10 @@ static int rtpcs_probe(struct platform_device *pdev)
+ 			return ret;
+ 	}
+ 
++	ret = devm_add_action_or_reset(dev, rtpcs_cancel_heal_action, ctrl);
++	if (ret)
++		return ret;
++
+ 	device_for_each_child_node_scoped(dev, child) {
+ 		ret = fwnode_property_read_u32(child, "reg", &sds_id);
+ 		if (ret)
+@@ -5421,6 +5630,15 @@ static int rtpcs_probe(struct platform_device *pdev)
+ 		ret = devm_add_action_or_reset(dev, rtpcs_sds_put_fwnode, sds);
+ 		if (ret)
+ 			return ret;
++
++		sds->skip_rx_cali =
++			fwnode_property_present(sds->fwnode,
++						"realtek,skip-rx-calibration");
++		sds->hisgmii = fwnode_property_present(sds->fwnode,
++						       "realtek,hisgmii");
++		ret = rtpcs_sds_parse_fwnode_overrides(dev, sds);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	ret = rtpcs_map_links(dev, ctrl);
+@@ -5458,6 +5676,7 @@ static const struct phylink_pcs_ops rtpcs_pcs_ops = {
+ 	.pcs_an_restart		= rtpcs_pcs_an_restart,
+ 	.pcs_config		= rtpcs_pcs_config,
+ 	.pcs_get_state		= rtpcs_pcs_get_state,
++	.pcs_link_up		= rtpcs_pcs_link_up,
+ };
+ 
+ static const struct rtpcs_sds_ops rtpcs_838x_sds_ops = {
+@@ -5614,7 +5833,12 @@ static struct platform_driver rtpcs_driver = {
+ 	},
+ 	.probe = rtpcs_probe,
+ };
+-module_platform_driver(rtpcs_driver);
++/*
++ * Linked into rtl930x-spi.ko: its module init registers this platform
++ * driver before the SPI probe spawns the child pcs device, so the bind is
++ * synchronous and ordered.
++ */
++struct platform_driver *rtl930x_pcs_platform_driver = &rtpcs_driver;
+ 
+ MODULE_AUTHOR("Markus Stockhausen <markus.stockhausen@gmx.de>");
+ MODULE_AUTHOR("Jonas Jelonek <jelonek.jonas@gmail.com>");

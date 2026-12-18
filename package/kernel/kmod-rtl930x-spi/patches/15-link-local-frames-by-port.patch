@@ -1,0 +1,99 @@
+rtl_otto: link-local frames reach the Ethernet CPU port, and leave by one port
+
+BPDUs, LLDP and EAPOL frames from a user port were trapped to the silicon
+CPU port, which the CR1000A's Ethernet link to the host is not: they did
+not reach Linux (1 of 20 injected BPDUs did). And a BPDU the host sent for
+one bridged port left through every port, as it went in the bridge VID.
+
+Flood those frames to the CPU port alone, where they leave in the VLAN of
+the port they came in on (which names the port, see patch 14), forward
+them from the CPU port by VLAN, and keep a bridged port's own tag_8021q
+VLAN so the tagger can send a link-local frame for that one port in it.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 6002f66..4aedcbd 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -92,20 +92,56 @@ static void otto_dsa_83xx_mc_pmasks_setup(struct otto_dsa_priv *priv)
+ 				      GENMASK_ULL(priv->r->cpu_port - 1, 0));
+ }
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++#define RTL930X_RMA_BPDU_FLD_PMSK	0x9F18
++#define RTL930X_RMA_EAPOL_FLD_PMSK	0x9F1C
++#define RTL930X_RMA_LLDP_FLD_PMSK	0x9F24
++
++/* A trap goes to the silicon CPU port, which the Ethernet link to the host
++ * is not: flood such a frame to the CPU port alone instead. It leaves there
++ * in the VLAN of the port it came in on, which names that port to the
++ * tagger. From the CPU port it follows the VLAN it was sent in: the port's
++ * own, kept for it while it is bridged (otto_dsa_tag_8021q_vlan_del()).
++ */
++static bool otto_dsa_930x_rma_to_cpu_link(struct otto_dsa_priv *priv,
++					  rma_ctrl_t type, u32 fld_pmsk)
++{
++	if (priv->family_id != RTL9300_FAMILY_ID)
++		return false;
++	regmap_write(priv->map, fld_pmsk, BIT(priv->r->cpu_port));
++	for (int i = 0; i < priv->r->cpu_port; i++)
++		priv->r->set_receive_management_action(priv, i, type, FLOODALL);
++	priv->r->set_receive_management_action(priv, priv->r->cpu_port, type, FORWARD);
++	return true;
++}
++#endif
++
+ static void otto_dsa_setup_bpdu_traps(struct otto_dsa_priv *priv)
+ {
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (otto_dsa_930x_rma_to_cpu_link(priv, BPDU, RTL930X_RMA_BPDU_FLD_PMSK))
++		return;
++#endif
+ 	for (int i = 0; i < priv->r->cpu_port; i++)
+ 		priv->r->set_receive_management_action(priv, i, BPDU, TRAP2CPU);
+ }
+ 
+ static void otto_dsa_setup_lldp_traps(struct otto_dsa_priv *priv)
+ {
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (otto_dsa_930x_rma_to_cpu_link(priv, LLDP, RTL930X_RMA_LLDP_FLD_PMSK))
++		return;
++#endif
+ 	for (int i = 0; i < priv->r->cpu_port; i++)
+ 		priv->r->set_receive_management_action(priv, i, LLDP, TRAP2CPU);
+ }
+ 
+ static void otto_dsa_93xx_setup_eapol_traps(struct otto_dsa_priv *priv)
+ {
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (otto_dsa_930x_rma_to_cpu_link(priv, EAPOL, RTL930X_RMA_EAPOL_FLD_PMSK))
++		return;
++#endif
+ 	for (int i = 0; i < priv->r->cpu_port; i++)
+ 		priv->r->set_receive_management_action(priv, i, EAPOL, TRAP2CPU);
+ }
+@@ -582,6 +618,24 @@ static int otto_dsa_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
+ 	if (vid >= MAX_VLANS)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* tag_8021q drops a port's own VLAN when the port joins a bridge. Keep
++	 * it, on the port and the CPU port: the tagger sends a link-local frame
++	 * (BPDU, LLDP, EAPOL) for that port alone in it, where the bridge VID
++	 * would flood it to every bridged port. Frames from the port never
++	 * enter it, as they are classified into the PVID, the bridge VID.
++	 */
++	if (priv->family_id == RTL9300_FAMILY_ID) {
++		struct dsa_port *dp;
++
++		dsa_switch_for_each_user_port(dp, ds)
++			if (dsa_tag_8021q_standalone_vid(dp) == vid &&
++			    (port == dp->index || port == priv->r->cpu_port) &&
++			    dsa_port_bridge_dev_get(dp))
++				return 0;
++	}
++#endif
++
+ 	mutex_lock(&priv->reg_mutex);
+ 
+ 	priv->r->vlan_tables_read(vid, &info);

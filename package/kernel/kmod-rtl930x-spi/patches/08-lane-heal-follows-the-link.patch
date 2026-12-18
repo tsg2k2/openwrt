@@ -1,0 +1,121 @@
+pcs-rtl-otto: lane heal follows the link and the lane's autoneg setting
+
+The post-link-up lane check kept kicking a lane whose link phylink had
+already taken down again (a partner that drops the link inside the check
+window), up to three resets and a "stuck unsynced" error for a lane that
+was merely idle.  Read the MAC's forced-link bit for the port first and
+stop when it is clear.
+
+A lane running without clause-37 autonegotiation gains nothing from an
+autoneg restart; go straight to the lane re-setup there.  The final error
+names the lane BMCR and the number of kicks.
+
+---
+diff --git a/pcs-rtl-otto.c b/pcs-rtl-otto.c
+index 2325b33..7deda71 100644
+--- a/pcs-rtl-otto.c
++++ b/pcs-rtl-otto.c
+@@ -95,6 +95,8 @@ static inline int phy_get_manual_tx_polarity(struct fwnode_handle *fwnode,
+ #define RTPCS_930X_MAC_LINK_DUP_STS		0xcb28
+ #define RTPCS_930X_MAC_LINK_SPD_STS		0xcb18
+ #define RTPCS_930X_MAC_LINK_STS			0xcb10
++#define RTPCS_930X_MAC_FORCE_MODE_CTRL		0xca1c
++#define RTPCS_930X_MAC_FORCE_LINK_EN		BIT(1)
+ #define RTPCS_930X_MAC_RX_PAUSE_STS		0xcb30
+ #define RTPCS_930X_MAC_TX_PAUSE_STS		0xcb2c
+ 
+@@ -711,6 +713,7 @@ struct rtpcs_serdes {
+ 	int n_fwnode_overrides;
+ 	struct delayed_work heal_work;	/* post-link-up lane sync check */
+ 	int heal_kicks;
++	int heal_port;		/* switch port of the link being checked */
+ 	struct delayed_work cali_work;
+ 	enum rtpcs_rx_phase rx_phase;
+ 	u8 rxcal_tries;
+@@ -748,6 +751,10 @@ struct rtpcs_config {
+ 	int mac_link_sts;
+ 	int mac_rx_pause_sts;
+ 	int mac_tx_pause_sts;
++	/* MAC_FORCE_MODE_CTRL of port 0 (stride 4) and its forced-link bit;
++	 * 0 when the family does not describe them */
++	int mac_force_mode_ctrl;
++	u32 mac_force_link_en;
+ 	u8 serdes_count;
+ 
+ 	const struct phylink_pcs_ops *pcs_ops;
+@@ -5181,8 +5188,9 @@ static void rtpcs_sds_apply_fwnode_overrides(struct rtpcs_serdes *sds)
+  * SerDes still runs the previous session) stays silently RX-dead: the port
+  * shows link, the lane never reaches sync, nothing forwards.  Verify the
+  * lane shortly after every link-up and kick it back into sync if needed:
+- * first by restarting the lane autoneg, then by re-running the full lane
+- * setup.
++ * first by restarting the lane autoneg (when the lane runs it), then by
++ * re-running the full lane setup.  A link that phylink has taken down again
++ * in the meantime is left alone: an idle lane is not a stuck one.
+  */
+ #define RTPCS_HEAL_DELAY_MS	2000
+ #define RTPCS_HEAL_MAX_KICKS	3
+@@ -5192,7 +5200,8 @@ static void rtpcs_sds_heal_work(struct work_struct *work)
+ 	struct rtpcs_serdes *sds = container_of(to_delayed_work(work),
+ 						struct rtpcs_serdes, heal_work);
+ 	struct rtpcs_ctrl *ctrl = sds->ctrl;
+-	int bmsr;
++	int bmsr, bmcr;
++	bool an;
+ 
+ 	mutex_lock(&ctrl->lock);
+ 
+@@ -5209,7 +5218,24 @@ static void rtpcs_sds_heal_work(struct work_struct *work)
+ 		goto out;
+ 	}
+ 
+-	if (sds->heal_kicks < 2) {
++	/* The MAC holds a phylink-driven link up through its force bit; once
++	 * phylink has dropped the link again there is nothing to heal. */
++	if (ctrl->cfg->mac_force_mode_ctrl) {
++		unsigned int fm;
++
++		if (!regmap_read(ctrl->map, ctrl->cfg->mac_force_mode_ctrl +
++				 4 * sds->heal_port, &fm) &&
++		    !(fm & ctrl->cfg->mac_force_link_en)) {
++			dev_dbg(ctrl->dev, "SerDes %u link went down, lane check stopped\n",
++				sds->id);
++			goto out;
++		}
++	}
++
++	bmcr = rtpcs_sds_read(sds, ctrl->cfg->phy_page, MII_BMCR);
++	an = bmcr >= 0 && (bmcr & BMCR_ANENABLE);
++
++	if (an && sds->heal_kicks < 2) {
+ 		dev_warn(ctrl->dev,
+ 			 "SerDes %u link up but lane unsynced (BMSR 0x%04x), restarting lane AN\n",
+ 			 sds->id, bmsr);
+@@ -5230,8 +5256,8 @@ static void rtpcs_sds_heal_work(struct work_struct *work)
+ 		sds->ops->restart_autoneg(sds);
+ 	} else {
+ 		dev_err(ctrl->dev,
+-			"SerDes %u lane stuck unsynced (BMSR 0x%04x); a cold boot may be required\n",
+-			sds->id, bmsr);
++			"SerDes %u lane stuck unsynced (BMCR 0x%04x, BMSR 0x%04x) after %d kicks; a cold boot may be required\n",
++			sds->id, bmcr, bmsr, sds->heal_kicks);
+ 		goto out;
+ 	}
+ 
+@@ -5254,6 +5280,7 @@ static void rtpcs_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 		return;
+ 
+ 	sds->heal_kicks = 0;
++	sds->heal_port = link->port;
+ 	mod_delayed_work(system_wq, &sds->heal_work,
+ 			 msecs_to_jiffies(RTPCS_HEAL_DELAY_MS));
+ }
+@@ -5769,6 +5796,8 @@ static const struct rtpcs_config rtpcs_930x_cfg = {
+ 	.mac_link_sts		= RTPCS_930X_MAC_LINK_STS,
+ 	.mac_rx_pause_sts	= RTPCS_930X_MAC_RX_PAUSE_STS,
+ 	.mac_tx_pause_sts	= RTPCS_930X_MAC_TX_PAUSE_STS,
++	.mac_force_mode_ctrl	= RTPCS_930X_MAC_FORCE_MODE_CTRL,
++	.mac_force_link_en	= RTPCS_930X_MAC_FORCE_LINK_EN,
+ 	.serdes_count		= RTPCS_930X_SERDES_CNT,
+ 	.pcs_ops		= &rtpcs_pcs_ops,
+ 	.sds_ops		= &rtpcs_930x_sds_ops,
