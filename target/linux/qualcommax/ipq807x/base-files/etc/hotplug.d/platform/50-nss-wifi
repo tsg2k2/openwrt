@@ -1,0 +1,24 @@
+#!/bin/sh
+# nss-wifi's state changes (uevent NSS_WIFI_STATE on its platform device): log them where LuCI's
+# status page reads them, and let the WLAN flowtable follow -- the hardware one while the firmware
+# holds the radios, the software one otherwise (wifi-fastpath.sh decides). A radio that can join
+# the offload after the arm (rearm) restarts the service.
+[ "$ACTION" = change ] && [ -n "$NSS_WIFI_STATE" ] || exit 0
+
+d=$(ls -d /sys/bus/platform/drivers/nss-wifi/*/ 2>/dev/null | grep -v '/module/$' | head -1)
+case "$NSS_WIFI_STATE" in
+armed)	 logger -t nss-offload "armed: $(cat "${d}state" 2>/dev/null)" ;;
+granted) logger -t nss-offload "armed: $(cat "${d}state" 2>/dev/null), lanes $(cat "${d}lane_ifaces" 2>/dev/null)" ;;
+failed)	 logger -p daemon.crit -t nss-offload "the arm failed (see dmesg) -- the NSS core is stopped, WiFi is native until the offload restarts" ;;
+stopped) logger -p daemon.crit -t nss-offload "the NSS core stopped under the offload -- WiFi is native until the offload restarts" ;;
+unloaded) logger -t nss-offload "nss-wifi unloaded: the radios are ath11k's again, WiFi is native" ;;
+rearm)	 logger -t nss-offload "a radio can join the offload now: restarting it"
+	 # outside this handler: the restart's own state changes are uevents too
+	 ( /etc/init.d/nss-offload restart >/dev/null 2>&1 & )
+	 exit 0 ;;
+revoked) logger -p daemon.crit -t nss-offload "the lane watchdog revoked the offload -- WiFi is native until the offload restarts" ;;
+*)	 exit 0 ;;
+esac
+case "$NSS_WIFI_STATE" in
+granted | failed | stopped | unloaded | revoked) /usr/libexec/wifi-fastpath.sh ;;
+esac

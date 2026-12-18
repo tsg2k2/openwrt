@@ -1,0 +1,6 @@
+# gen.sh side files
+*.elf
+*.gen.lds
+*.geom
+*.geom.json
+*.tcm.lds.inc

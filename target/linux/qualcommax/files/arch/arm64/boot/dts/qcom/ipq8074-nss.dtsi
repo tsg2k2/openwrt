@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+/*
+ * The IPQ807x NSS: its two Ubicom32 cores (qcom,ipq8074-nss-rproc, remoteproc instances) and the
+ * DDR region their images run from. The nodes are disabled: a board that uses the NSS enables the
+ * core(s) it runs and the service nodes on them. The Wi-Fi offload (qcom,ipq8074-nss-wifi) is a
+ * child of core 0, which runs its image, qcom/ipq8074/nss-wifi.elf; the board enables it and lists its lanes,
+ * one per radio.
+ *
+ * nss_region is the 16 MB window the bootloader leaves at 0x40000000 (the images are linked
+ * there: core 0 at the base, core 1 at +8 MB); nss_pool, 32 MB wherever the kernel finds it, holds
+ * the Wi-Fi offload's downlink frame pools. The clock rates are the ones the cores run at: the
+ * UBI32 core at its 1.6896 GHz turbo rate, the NoC and AXI clocks at the NSS NoC bias PLL
+ * (416.5 MHz), the PTP reference at the PPE clock / 4. The NPU rail stays at its boot level
+ * unless a board gives a core the rail's power domain (npu_cpr in ipq8074.dtsi) and
+ * nss_opp_table, the rail level each core rate needs.
+ */
+
+#include <dt-bindings/clock/qcom,gcc-ipq8074.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	/*
+	 * The UBI32 core's rates and the level of the NPU rail each needs: level 1 (the NOM
+	 * fuse corner) up to 1497.6 MHz, level 2 (TURBO) for 1689.6 MHz.
+	 */
+	nss_opp_table: opp-table-nss {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-748800000 {
+			opp-hz = /bits/ 64 <748800000>;
+			required-opps = <&npu_cpr_opp1>;
+		};
+
+		opp-1497600000 {
+			opp-hz = /bits/ 64 <1497600000>;
+			required-opps = <&npu_cpr_opp1>;
+		};
+
+		opp-1689600000 {
+			opp-hz = /bits/ 64 <1689600000>;
+			required-opps = <&npu_cpr_opp2>;
+		};
+	};
+
+	reserved-memory {
+		/* ipq8074.dtsi reserves it on every board; this names it */
+		nss_region: nss@40000000 {
+			reg = <0x0 0x40000000 0x0 0x01000000>;
+			no-map;
+		};
+
+		/* the Wi-Fi offload's downlink frame pools (its memory-region): a board that enables
+		 * the service enables this too. Three 16 MB slices: the SoC's two radios, and a spare
+		 * for a PCIe radio's lane (nss-wifi pci_pool_region) */
+		nss_pool: nss-pool {
+			size = <0x0 0x03000000>;
+			alignment = <0x0 0x00200000>;
+			alloc-ranges = <0x0 0x40000000 0x0 0x80000000>;
+			no-map;
+			status = "disabled";
+		};
+	};
+};
+
+&soc {
+	nss0: remoteproc@39000000 {
+		compatible = "qcom,ipq8074-nss-rproc";
+		interrupts = <GIC_SPI 377 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 378 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 379 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 380 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 381 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 382 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 383 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 384 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 385 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 386 IRQ_TYPE_EDGE_RISING>;
+		reg = <0x39000000 0x1000>,
+		      <0x38000000 0x30000>;
+		reg-names = "csr", "imem";
+		mboxes = <&apcs_glb 13>;	/* H2N doorbell: APCS IPC bit 13 */
+		mbox-names = "doorbell";
+		clocks = <&gcc GCC_NSS_NOC_CLK>,
+			 <&gcc GCC_NSS_PTP_REF_CLK>,
+			 <&gcc GCC_NSS_CSR_CLK>,
+			 <&gcc GCC_NSS_CFG_CLK>,
+			 <&gcc GCC_NSS_IMEM_CLK>,
+			 <&gcc GCC_NSSNOC_QOSGEN_REF_CLK>,
+			 <&gcc GCC_MEM_NOC_NSS_AXI_CLK>,
+			 <&gcc GCC_NSSNOC_SNOC_CLK>,
+			 <&gcc GCC_NSSNOC_TIMEOUT_REF_CLK>,
+			 <&gcc GCC_NSS_CE_AXI_CLK>,
+			 <&gcc GCC_NSS_CE_APB_CLK>,
+			 <&gcc GCC_NSSNOC_CE_AXI_CLK>,
+			 <&gcc GCC_NSSNOC_CE_APB_CLK>,
+			 <&gcc GCC_NSSNOC_UBI0_AHB_CLK>,
+			 <&gcc GCC_UBI0_CORE_CLK>,
+			 <&gcc GCC_UBI0_AHB_CLK>,
+			 <&gcc GCC_UBI0_AXI_CLK>,
+			 <&gcc GCC_UBI0_MPT_CLK>,
+			 <&gcc GCC_UBI0_NC_AXI_CLK>;
+		assigned-clocks = <&gcc GCC_NSS_NOC_CLK>,
+				  <&gcc GCC_NSS_PTP_REF_CLK>,
+				  <&gcc GCC_NSS_CSR_CLK>,
+				  <&gcc GCC_NSS_CFG_CLK>,
+				  <&gcc GCC_NSS_IMEM_CLK>,
+				  <&gcc GCC_NSSNOC_QOSGEN_REF_CLK>,
+				  <&gcc GCC_MEM_NOC_NSS_AXI_CLK>,
+				  <&gcc GCC_NSSNOC_SNOC_CLK>,
+				  <&gcc GCC_NSSNOC_TIMEOUT_REF_CLK>,
+				  <&gcc GCC_NSS_CE_AXI_CLK>,
+				  <&gcc GCC_NSS_CE_APB_CLK>,
+				  <&gcc GCC_NSSNOC_CE_AXI_CLK>,
+				  <&gcc GCC_NSSNOC_CE_APB_CLK>,
+				  <&gcc GCC_NSSNOC_UBI0_AHB_CLK>,
+				  <&gcc GCC_UBI0_CORE_CLK>,
+				  <&gcc GCC_UBI0_AHB_CLK>,
+				  <&gcc GCC_UBI0_AXI_CLK>,
+				  <&gcc GCC_UBI0_MPT_CLK>,
+				  <&gcc GCC_UBI0_NC_AXI_CLK>;
+		assigned-clock-rates = <416500000>, <75000000>, <200000000>,
+				       <100000000>, <400000000>, <19200000>,
+				       <416500000>, <266666666>, <4800000>,
+				       <200000000>, <200000000>, <200000000>,
+				       <200000000>, <200000000>, <1689600000>,
+				       <200000000>, <416500000>, <25000000>,
+				       <416500000>;
+		clock-names = "noc", "ptp-ref", "csr", "cfg",
+			      "imem", "nssnoc-qosgen-ref", "mem-noc-axi", "nssnoc-snoc",
+			      "nssnoc-timeout-ref", "ce-axi", "ce-apb", "nssnoc-ce-axi",
+			      "nssnoc-ce-apb", "nssnoc-ahb", "core", "ahb",
+			      "axi", "mpt", "nc-axi";
+		resets = <&gcc GCC_UBI0_CLKRST_CLAMP_ENABLE>,
+			 <&gcc GCC_UBI0_AXI_ARES>,
+			 <&gcc GCC_UBI0_AHB_ARES>,
+			 <&gcc GCC_UBI0_NC_AXI_ARES>,
+			 <&gcc GCC_UBI0_CORE_CLAMP_ENABLE>;
+		reset-names = "clkrst-clamp", "axi", "ahb", "nc-axi", "core-clamp";
+		memory-region = <&nss_region>;
+		firmware-name = "qcom/ipq8074/nss-wifi.elf";	/* the Wi-Fi offload: one image for 1..3 lanes */
+		status = "disabled";
+
+		/* the Wi-Fi offload service: the board enables it and adds one lane@N per radio */
+		nss_wifi: wifi {
+			compatible = "qcom,ipq8074-nss-wifi";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			memory-region = <&nss_pool>;
+			status = "disabled";
+		};
+	};
+
+	nss1: remoteproc@39400000 {
+		compatible = "qcom,ipq8074-nss-rproc";
+		interrupts = <GIC_SPI 390 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 391 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 392 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 393 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 394 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 395 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 396 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 397 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 398 IRQ_TYPE_EDGE_RISING>;
+		reg = <0x39400000 0x1000>,
+		      <0x38030000 0x30000>;
+		reg-names = "csr", "imem";
+		clocks = <&gcc GCC_NSS_NOC_CLK>,
+			 <&gcc GCC_NSS_PTP_REF_CLK>,
+			 <&gcc GCC_NSS_CSR_CLK>,
+			 <&gcc GCC_NSS_CFG_CLK>,
+			 <&gcc GCC_NSS_IMEM_CLK>,
+			 <&gcc GCC_NSSNOC_QOSGEN_REF_CLK>,
+			 <&gcc GCC_MEM_NOC_NSS_AXI_CLK>,
+			 <&gcc GCC_NSSNOC_SNOC_CLK>,
+			 <&gcc GCC_NSSNOC_TIMEOUT_REF_CLK>,
+			 <&gcc GCC_NSS_CE_AXI_CLK>,
+			 <&gcc GCC_NSS_CE_APB_CLK>,
+			 <&gcc GCC_NSSNOC_CE_AXI_CLK>,
+			 <&gcc GCC_NSSNOC_CE_APB_CLK>,
+			 <&gcc GCC_NSSNOC_UBI1_AHB_CLK>,
+			 <&gcc GCC_UBI1_CORE_CLK>,
+			 <&gcc GCC_UBI1_AHB_CLK>,
+			 <&gcc GCC_UBI1_AXI_CLK>,
+			 <&gcc GCC_UBI1_MPT_CLK>,
+			 <&gcc GCC_UBI1_NC_AXI_CLK>;
+		assigned-clocks = <&gcc GCC_NSS_NOC_CLK>,
+				  <&gcc GCC_NSS_PTP_REF_CLK>,
+				  <&gcc GCC_NSS_CSR_CLK>,
+				  <&gcc GCC_NSS_CFG_CLK>,
+				  <&gcc GCC_NSS_IMEM_CLK>,
+				  <&gcc GCC_NSSNOC_QOSGEN_REF_CLK>,
+				  <&gcc GCC_MEM_NOC_NSS_AXI_CLK>,
+				  <&gcc GCC_NSSNOC_SNOC_CLK>,
+				  <&gcc GCC_NSSNOC_TIMEOUT_REF_CLK>,
+				  <&gcc GCC_NSS_CE_AXI_CLK>,
+				  <&gcc GCC_NSS_CE_APB_CLK>,
+				  <&gcc GCC_NSSNOC_CE_AXI_CLK>,
+				  <&gcc GCC_NSSNOC_CE_APB_CLK>,
+				  <&gcc GCC_NSSNOC_UBI1_AHB_CLK>,
+				  <&gcc GCC_UBI1_CORE_CLK>,
+				  <&gcc GCC_UBI1_AHB_CLK>,
+				  <&gcc GCC_UBI1_AXI_CLK>,
+				  <&gcc GCC_UBI1_MPT_CLK>,
+				  <&gcc GCC_UBI1_NC_AXI_CLK>;
+		assigned-clock-rates = <416500000>, <75000000>, <200000000>,
+				       <100000000>, <400000000>, <19200000>,
+				       <416500000>, <266666666>, <4800000>,
+				       <200000000>, <200000000>, <200000000>,
+				       <200000000>, <200000000>, <1689600000>,
+				       <200000000>, <416500000>, <25000000>,
+				       <416500000>;
+		clock-names = "noc", "ptp-ref", "csr", "cfg",
+			      "imem", "nssnoc-qosgen-ref", "mem-noc-axi", "nssnoc-snoc",
+			      "nssnoc-timeout-ref", "ce-axi", "ce-apb", "nssnoc-ce-axi",
+			      "nssnoc-ce-apb", "nssnoc-ahb", "core", "ahb",
+			      "axi", "mpt", "nc-axi";
+		resets = <&gcc GCC_UBI1_CLKRST_CLAMP_ENABLE>,
+			 <&gcc GCC_UBI1_AXI_ARES>,
+			 <&gcc GCC_UBI1_AHB_ARES>,
+			 <&gcc GCC_UBI1_NC_AXI_ARES>,
+			 <&gcc GCC_UBI1_CORE_CLAMP_ENABLE>;
+		reset-names = "clkrst-clamp", "axi", "ahb", "nc-axi", "core-clamp";
+		memory-region = <&nss_region>;
+		status = "disabled";
+	};
+};

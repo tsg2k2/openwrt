@@ -1,0 +1,74 @@
+config offload 'offload'
+	# NSS WiFi offload: /etc/init.d/nss-offload asks nss-wifi, which arms once the radios' APs are
+	# up (a radio without one is waited for 75 s, then left native). 1 = arm (default on this build),
+	# 0 = stock ath11k; a change applies on Save & Apply (or /etc/init.d/nss-offload reload), no reboot.
+	option enabled '1'
+	# The firmware image (a file in /lib/firmware/qcom/ipq8074). Unset: the image the device tree
+	# names for the NSS core (firmware-name: qcom/ipq8074/nss-wifi.elf). nss-wifi refuses an image with fewer worker lanes than the
+	# device tree has lanes, or built against another contract, before the core runs it.
+	#option firmware 'nss-wifi.elf'
+	# The lanes (one per radio, in the device tree's order: see `cat /sys/bus/platform/drivers/
+	# nss-wifi/*/lane_ifaces`) get the largest frame pool they hold and an in-flight ceiling, below
+	# which the firmware's airtime queue limit sets the depth from the radio's queueing delay: 7/8 of
+	# the pool on the PCIe 6 GHz radio, half the pool (at most 1023) at 5 GHz, 256 at 2.4 GHz (the
+	# firmware's CoDel manages what queues beyond it). To override, one comma-separated value per
+	# lane, e.g.:
+	#option inflight '1023,256,1791'
+	#option buffers '8191,8191,2047'
+	# 1 = qca_ppe installs PPE entries for WiFi-ingress flows and arms the fw flow-set (the fast path;
+	# qca_ppe's default while nss-wifi is loaded). 0 = WiFi flows stay on the host.
+	option wifi_flows '1'
+	# Lane watchdog (always on): a firmware worker lane that stops making progress is logged
+	# (logread -e nss-wifi) and flagged on LuCI's status page. 1 = also fall back automatically:
+	# every radio goes to the native ath11k path until the offload restarts. Off by default for public
+	# testing, so a stall is noticed and reported rather than hidden. Applies at once on Save & Apply.
+	option lane_fallback '0'
+	# NSS core clock: 1 = nss-wifi scales it (748.8 / 1497.6 / 1689.6 MHz) to the busiest lane's load,
+	# every 250 ms: an idle core sits at the lowest step, a loaded one at the top. 0 = the top step
+	# always. Current clock: LuCI's NSS status page, or /sys/kernel/debug/nss-wifi/status (dvfs row).
+	# Applies at once on Save & Apply.
+	option dvfs '1'
+	# Bandwidth vs latency of the Wi-Fi downlink: the name of a 'profile' section below. Applies at
+	# once on Save & Apply (the driver takes the values live).
+	option profile 'balanced'
+	# Sparse flows ahead of the bulk: a flow under 80 packets a second (a game, a call, a ping) that
+	# the PPE has found sparse goes out on this Wi-Fi TID instead of with the client's downloads --
+	# 5 = video, 6 = voice, 0 = off. Applies at once on Save & Apply.
+	option sparse_tid '5'
+
+# The downlink queue knobs nss-wifi exposes per lane (sysfs lane_aql_us, lane_codel_us, lane_capmax):
+# the airtime limit's radio sojourn target and the lane's CoDel target in us, and the in-flight cap's
+# ceiling in frames. One value for every lane, or a comma list per device-tree lane (here: 5 GHz,
+# 2.4 GHz, 6 GHz); 0 = the firmware's default. Measured with a 2x2 160 MHz client, download speed /
+# latency while downloading (5 GHz; 6 GHz): stock 1.48 G / 13 ms, 1.80 / 14; throughput 1.44 / 10,
+# 1.74 / 9; balanced 1.43 / 8, 1.70 / 8.5; latency 1.29 / 6, 1.55 / 5.5. With the offload off the
+# same client gets 1.49 / 13, 1.82 / 13.5. 'stock' takes mac80211's own limits (a 12 ms airtime
+# queue, a 20 ms CoDel target). Add your own.
+# The 6 GHz radio's firmware (WLAN.HK.2.13) fills an aggregate from about 1200 frames in flight, and
+# around that depth the airtime limit has two stable states (1.5 G / 5 ms or 1.8 G / 12 ms, whichever
+# it came from). So on the 6 GHz lane balanced holds a fixed ceiling just under it and throughput
+# runs above it. Measured on 2.13, 6 GHz download / latency while downloading: balanced 1.58 G /
+# 5.8 ms, throughput 1.8 / 13, a 3500 us target alone 1.40 / 4.3; offload off 1.71 / 10.5.
+config profile 'stock'
+	option title 'Like stock OpenWrt'
+	option aql_us '12000'
+	option codel_us '20000'
+	option capmax '0'
+
+config profile 'throughput'
+	option title 'Throughput'
+	option aql_us '5000,5000,12000'
+	option codel_us '2500'
+	option capmax '0'
+
+config profile 'balanced'
+	option title 'Balanced'
+	option aql_us '3500,3500,9000'
+	option codel_us '1000'
+	option capmax '0,0,1100'
+
+config profile 'latency'
+	option title 'Low latency'
+	option aql_us '2000'
+	option codel_us '1000'
+	option capmax '512,0,896'
