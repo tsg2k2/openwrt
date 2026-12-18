@@ -1,0 +1,13 @@
+What:		/sys/bus/platform/devices/<nss-core>/core_rate_hz
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		The clock of an IPQ807x NSS core (qcom,ipq8074-nss-rproc), in Hz.
+		Reading returns the rate in force. Writing sets it; only a rate the
+		clock tree has exactly is accepted (on the IPQ807x: 748800000,
+		1497600000, 1689600000), anything else fails with EINVAL. The core
+		runs on through the change (the PLL behind it updates its rate
+		dynamically). The service running on the core normally governs the
+		rate from its own load meter (nss-wifi's dvfs parameters); this file
+		is for reading it and for a manual A/B with that governor off.
