@@ -1,0 +1,16 @@
+#!/bin/sh
+# SQM's stock example queue ('eth1', a software cake on a port this board does not have) becomes the
+# uplink in hardware: the PPE switch port, the hw_ppe.qos script, still off until a rate is set and
+# it is enabled in Network -> SQM QoS. A queue the user already set up is left alone.
+[ -f /etc/config/sqm ] || exit 0
+[ "$(uci -q get sqm.eth1.interface)" = eth1 ] && [ "$(uci -q get sqm.eth1.enabled)" = 0 ] || exit 0
+dev=$(uci -q get network.wan.device); dev=${dev:-wan}
+uci -q batch <<-EOF
+	rename sqm.eth1=wan
+	set sqm.wan.interface=$dev
+	set sqm.wan.script=hw_ppe.qos
+	set sqm.wan.download=0
+	set sqm.wan.upload=0
+	commit sqm
+EOF
+exit 0
