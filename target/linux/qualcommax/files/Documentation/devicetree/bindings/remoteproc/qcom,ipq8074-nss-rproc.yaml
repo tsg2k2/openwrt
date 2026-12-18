@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/qcom,ipq8074-nss-rproc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm IPQ8074 NSS UBI32 network core
+
+maintainers:
+  - Yury Ilyanok <yury.ilyanok@gmail.com>
+
+description:
+  The IPQ807x SoCs carry two Ubicom32 (UBI32) network processing cores, the NSS
+  cores. Each runs an ELF image the host loads into the NSS reserved DDR region
+  (or the shared on-chip IMEM) and releases from reset. One node per core. The
+  services a core runs (the Wi-Fi offload, qcom,ipq8074-nss-wifi) are child
+  nodes; a service's driver boots the core when it has a use for it.
+
+properties:
+  compatible:
+    const: qcom,ipq8074-nss-rproc
+
+  reg:
+    items:
+      - description: the core's control registers (reset, boot address, IFETCH range)
+      - description: the NSS IMEM (on-chip SRAM) window, shared by both cores
+
+  reg-names:
+    items:
+      - const: csr
+      - const: imem
+
+  interrupts:
+    minItems: 9
+    maxItems: 10
+    description: the core's N2H interrupts
+
+  clocks:
+    minItems: 19
+    maxItems: 19
+
+  clock-names:
+    items:
+      - const: noc
+      - const: ptp-ref
+      - const: csr
+      - const: cfg
+      - const: imem
+      - const: nssnoc-qosgen-ref
+      - const: mem-noc-axi
+      - const: nssnoc-snoc
+      - const: nssnoc-timeout-ref
+      - const: ce-axi
+      - const: ce-apb
+      - const: nssnoc-ce-axi
+      - const: nssnoc-ce-apb
+      - const: nssnoc-ahb
+      - const: core
+      - const: ahb
+      - const: axi
+      - const: mpt
+      - const: nc-axi
+
+  resets:
+    items:
+      - description: GCC_UBIn_CLKRST_CLAMP_ENABLE
+      - description: GCC_UBIn_AXI_ARES
+      - description: GCC_UBIn_AHB_ARES
+      - description: GCC_UBIn_NC_AXI_ARES
+      - description: GCC_UBIn_CORE_CLAMP_ENABLE
+
+  reset-names:
+    items:
+      - const: clkrst-clamp
+      - const: axi
+      - const: ahb
+      - const: nc-axi
+      - const: core-clamp
+
+  memory-region:
+    maxItems: 1
+    description:
+      The NSS reserved DDR region. The image's loadable segments must fall
+      inside it or inside the IMEM.
+
+  firmware-name:
+    maxItems: 1
+    description: the image the core runs, relative to the firmware search path
+
+  mboxes:
+    maxItems: 1
+    description: the host-to-NSS doorbell, an APCS IPC channel
+
+  mbox-names:
+    items:
+      - const: doorbell
+
+  npu-supply:
+    description:
+      the NPU rail; without operating-points-v2 it stays at the level the
+      bootloader left
+
+  power-domains:
+    maxItems: 1
+    description: the NPU rail's power domain
+
+  operating-points-v2:
+    description:
+      The core clock's rates, each with the NPU rail level it needs, as a
+      required OPP of the rail's power domain or as the level of npu-supply.
+      The rail then follows the rate the core runs at.
+
+  wifi:
+    $ref: /schemas/net/wireless/qcom,ipq8074-nss-wifi.yaml#
+    description: the Wi-Fi offload service, on core 0
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - memory-region
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/qcom,gcc-ipq8074.h>
+    #include <dt-bindings/reset/qcom,gcc-ipq8074.h>
+    remoteproc@39000000 {
+        compatible = "qcom,ipq8074-nss-rproc";
+        reg = <0x39000000 0x1000>, <0x38000000 0x30000>;
+        reg-names = "csr", "imem";
+        clocks = <&gcc GCC_NSS_NOC_CLK>, <&gcc GCC_NSS_PTP_REF_CLK>,
+                 <&gcc GCC_NSS_CSR_CLK>, <&gcc GCC_NSS_CFG_CLK>,
+                 <&gcc GCC_NSS_IMEM_CLK>, <&gcc GCC_NSSNOC_QOSGEN_REF_CLK>,
+                 <&gcc GCC_MEM_NOC_NSS_AXI_CLK>, <&gcc GCC_NSSNOC_SNOC_CLK>,
+                 <&gcc GCC_NSSNOC_TIMEOUT_REF_CLK>, <&gcc GCC_NSS_CE_AXI_CLK>,
+                 <&gcc GCC_NSS_CE_APB_CLK>, <&gcc GCC_NSSNOC_CE_AXI_CLK>,
+                 <&gcc GCC_NSSNOC_CE_APB_CLK>, <&gcc GCC_NSSNOC_UBI0_AHB_CLK>,
+                 <&gcc GCC_UBI0_CORE_CLK>, <&gcc GCC_UBI0_AHB_CLK>,
+                 <&gcc GCC_UBI0_AXI_CLK>, <&gcc GCC_UBI0_MPT_CLK>,
+                 <&gcc GCC_UBI0_NC_AXI_CLK>;
+        clock-names = "noc", "ptp-ref", "csr", "cfg",
+                      "imem", "nssnoc-qosgen-ref", "mem-noc-axi", "nssnoc-snoc",
+                      "nssnoc-timeout-ref", "ce-axi", "ce-apb", "nssnoc-ce-axi",
+                      "nssnoc-ce-apb", "nssnoc-ahb", "core", "ahb",
+                      "axi", "mpt", "nc-axi";
+        assigned-clocks = <&gcc GCC_UBI0_CORE_CLK>;
+        assigned-clock-rates = <1689600000>;
+        resets = <&gcc GCC_UBI0_CLKRST_CLAMP_ENABLE>,
+                 <&gcc GCC_UBI0_AXI_ARES>,
+                 <&gcc GCC_UBI0_AHB_ARES>,
+                 <&gcc GCC_UBI0_NC_AXI_ARES>,
+                 <&gcc GCC_UBI0_CORE_CLAMP_ENABLE>;
+        reset-names = "clkrst-clamp", "axi", "ahb", "nc-axi", "core-clamp";
+        memory-region = <&nss_region>;
+        firmware-name = "qcom/ipq8074/nss-wifi.elf";
+        mboxes = <&apcs_glb 13>;
+        mbox-names = "doorbell";
+
+        wifi {
+            compatible = "qcom,ipq8074-nss-wifi";
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            lane@0 {
+                reg = <0>;
+                qcom,radio = <&wifi 0>;
+            };
+        };
+    };
