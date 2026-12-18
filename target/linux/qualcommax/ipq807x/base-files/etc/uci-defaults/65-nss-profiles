@@ -1,0 +1,26 @@
+#!/bin/sh
+# The bandwidth/latency profiles (/etc/config/nss 'profile' sections, ABI 3.8) into a config kept
+# across an upgrade from an image that had none: the defaults and the selection, unless the user
+# already has profiles; and 'stock' into a config that predates it. Values: see /etc/config/nss.
+[ -f /etc/config/nss ] || exit 0
+uci -q get nss.offload >/dev/null || exit 0
+add() {
+	uci -q batch <<-EOT
+		set nss.$1=profile
+		set nss.$1.title='$2'
+		set nss.$1.aql_us='$3'
+		set nss.$1.codel_us='$4'
+		set nss.$1.capmax='$5'
+	EOT
+}
+if ! uci -q show nss | grep -q '=profile$'; then
+	add throughput 'Throughput' 5000 2500 0
+	add balanced 'Balanced' 3500 1000 0
+	add latency 'Low latency' 2000 1000 '512,0,896'
+fi
+# 'stock' came after the first three: add it to a config that has them but not it
+uci -q get nss.stock >/dev/null || add stock 'Like stock OpenWrt' 12000 20000 0
+uci -q get nss.offload.profile >/dev/null || uci -q set nss.offload.profile='balanced'
+uci -q get nss.offload.sparse_tid >/dev/null || uci -q set nss.offload.sparse_tid='5'
+uci commit nss
+exit 0
