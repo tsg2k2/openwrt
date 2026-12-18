@@ -11,6 +11,18 @@ import {
 import * as netifd from 'wifi.netifd';
 import * as iface from 'wifi.iface';
 
+/* netifd also turns multicast-to-unicast (and so hairpin) off for every port of a bridge
+ * device configured with multicast_to_unicast 0 in /etc/config/network */
+function bridge_mcast_to_ucast_off(bridge) {
+	let off = false;
+
+	libuci.cursor().foreach('network', 'device', (s) => {
+		if (s.name == bridge && s.multicast_to_unicast == '0')
+			off = true;
+	});
+	return off;
+}
+
 const PSK_HEX = /^[0-9a-fA-F]{64}$/;
 
 function key_kind(key) {
@@ -174,7 +186,15 @@ function iface_setup(config) {
 	else
 		append('bss', config.ifname);
 
-	if (config.multicast_to_unicast || config.proxy_arp)
+	/* A bridged AP port is put in hairpin mode with the bridge's multicast-to-unicast on by
+	 * netifd unless multicast_to_unicast is 0 or the AP is isolated: the BRIDGE forwards between
+	 * this AP's own clients. mac80211 must then not do it as well -- that is what the legacy shell
+	 * scripts' default (multicast_to_unicast unset = on) set ap_isolate for, and what this port
+	 * dropped: an unset option left mac80211 forwarding unicast itself (and group frames twice).
+	 * Through the bridge, frames between two clients of one AP also reach the NSS offload. */
+	if (config.multicast_to_unicast || config.proxy_arp ||
+	    (config.network_bridge && config.multicast_to_unicast !== false && !config.ap_isolate &&
+	     !bridge_mcast_to_ucast_off(config.network_bridge)))
 		config.ap_isolate = 1;
 
 	if (config.proxy_arp)
