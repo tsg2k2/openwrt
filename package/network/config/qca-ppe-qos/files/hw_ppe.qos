@@ -1,0 +1,111 @@
+################################################################################
+# hw_ppe.qos -- SQM in the Qualcomm PPE: the switch itself holds the rates.
+#
+# A flow the PPE has offloaded never reaches a qdisc on this box, so a software
+# shaper (cake, htb + fq_codel on an ifb) only ever sees a connection's first
+# packets. This script programs the switch instead:
+#
+#  upload    a tbf on the uplink's switch port, which the qca_ppe driver turns
+#            into the port's hardware shaper: three strict bands (priorities 8
+#            and up, 4 to 7, the bulk) plus the list it serves sparse flows on,
+#            and a queue limit of ten milliseconds of the rate that drops, so
+#            the standing queue stays on this router and short.
+#  download  a policer on the port's ingress (tc matchall police), which drops
+#            what arrives above the rate. That keeps the ISP's queue from
+#            filling: a download never waits in it, and TCP backs off here.
+#            A policer passes about 85 % of its rate; set the download a little
+#            above what the shaped link should carry rather than below it.
+#
+# Both run in hardware, for wired and offloaded Wi-Fi clients alike, with the
+# router's CPU idle. The queueing discipline chosen in SQM is not used (the
+# hardware has its own); link layer overhead applies to the download policer
+# (the shaper already adds the 20 bytes of preamble and gap per frame).
+#
+# The interface is the uplink: a switch port of the PPE ('wan'), a VLAN on it
+# ('wan.7') or a PPPoE device on it ('pppoe-wan'); the rates go on the port.
+################################################################################
+
+. ${SQM_LIB_DIR}/defaults.sh
+
+# The PPE port under $1: the device itself, the port of a VLAN on it, or the
+# port of the device a PPPoE interface runs on.
+hw_ppe_port() {
+	local d="$1"
+
+	case "$d" in
+	pppoe-*) d=$(uci -q get network."${d#pppoe-}".device) ;;
+	esac
+	d="${d%%.*}"
+	case "$(readlink -f /sys/class/net/"$d"/device 2>/dev/null)" in
+	*.ppe) echo "$d" ;;
+	*) return 1 ;;
+	esac
+}
+
+# sqm-scripts' $TC logs a command's output instead of printing it: what is read back
+# goes to tc itself.
+TC_BIN=$(command -v tc)
+
+# The download policer's tc preference: the last one the switch's classifier
+# holds, which qca-ppe-qos leaves to whatever owns the rates.
+HW_PPE_PREF=511
+
+sqm_prepare_script() {
+	do_modules
+}
+
+sqm_start() {
+	local port burst limit oh=""
+
+	[ -n "$IFACE" ] || return 1
+	port=$(hw_ppe_port "$IFACE") || {
+		sqm_error "hw_ppe: $IFACE is not on a PPE switch port; use another script"
+		return 1
+	}
+	sqm_prepare_script
+
+	if [ "${UPLINK}" -ne 0 ]; then
+		# the bucket holds a millisecond of the rate, the queue ten
+		burst=$((UPLINK / 8)); [ $burst -lt 3000 ] && burst=3000
+		limit=$((UPLINK * 10 / 8)); [ $limit -lt 30000 ] && limit=30000
+		$TC qdisc replace dev "$port" root handle 1: tbf rate ${UPLINK}kbit \
+			burst $burst limit $limit || return 1
+		$TC_BIN qdisc show dev "$port" root | grep -q offloaded || {
+			sqm_error "hw_ppe: the switch refused ${UPLINK} kbit/s on $port"
+			SILENT=1 $TC qdisc del dev "$port" root
+			return 1
+		}
+		sqm_log "hw_ppe: upload shaped to ${UPLINK} kbit/s on $port (hardware)"
+	else
+		SILENT=1 $TC qdisc del dev "$port" root
+	fi
+
+	SILENT=1 $TC filter del dev "$port" ingress pref $HW_PPE_PREF
+	if [ "${DOWNLINK}" -ne 0 ]; then
+		# shared with qca-ppe-qos' marking rules: only ever added, never replaced
+		SILENT=1 $TC qdisc add dev "$port" handle ffff: ingress
+		# sixteen milliseconds of the rate: less costs throughput, more
+		# lets a burst through into the ISP's queue
+		burst=$((DOWNLINK * 16 / 8)); [ $burst -lt 30000 ] && burst=30000
+		[ "${LINKLAYER:-none}" != none ] && [ "${OVERHEAD:-0}" -gt 0 ] && oh="overhead $OVERHEAD"
+		$TC filter add dev "$port" ingress pref $HW_PPE_PREF matchall skip_sw \
+			action police rate ${DOWNLINK}kbit burst $burst $oh conform-exceed drop/pipe
+		$TC_BIN filter show dev "$port" ingress pref $HW_PPE_PREF | grep -q in_hw || {
+			SILENT=1 $TC filter del dev "$port" ingress pref $HW_PPE_PREF
+			sqm_error "hw_ppe: the switch refused a ${DOWNLINK} kbit/s policer on $port"
+			return 1
+		}
+		sqm_log "hw_ppe: download policed to ${DOWNLINK} kbit/s on $port (hardware)"
+	fi
+	return 0
+}
+
+sqm_stop() {
+	local port
+
+	port=$(hw_ppe_port "$IFACE") || return 0
+	SILENT=1 $TC filter del dev "$port" ingress pref $HW_PPE_PREF
+	$TC_BIN qdisc show dev "$port" root | grep -q "tbf 1:" &&
+		SILENT=1 $TC qdisc del dev "$port" root
+	return 0
+}

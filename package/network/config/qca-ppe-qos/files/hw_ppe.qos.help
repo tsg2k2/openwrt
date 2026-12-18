@@ -1,0 +1,1 @@
+Hardware SQM in the Qualcomm PPE: the switch shapes the upload (with game, call and priority-device traffic served first) and polices the download, for offloaded wired and Wi-Fi traffic alike, with the CPU idle. Ignores the queueing discipline. Set the download about 5 % above the target: a policer passes ~85 % of its rate.
