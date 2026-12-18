@@ -1,0 +1,42 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: selftests: loopback on a DSA user port in a bridge
+
+The loopback tests listen on the tested port with an IPv4 protocol
+handler, but a bridge port's rx_handler takes every frame first, so the
+looped frame never reached the handler and every frame test of
+"ethtool -t" timed out on a bridged port while the same port passed
+standalone.
+
+For a DSA user port that is a bridge port, listen with a tap on the port
+instead, which sees frames before the bridge does, and skip the tap's
+outgoing copies. The frame is still identified by its addresses, the
+test magic and the test id.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/net/core/selftests.c
++++ b/net/core/selftests.c
+@@ -206,6 +206,10 @@
+ 	struct tcphdr *thdr;
+ 	struct iphdr *ihdr;
+ 
++	/* the tap on a bridged DSA user port also sees what goes out */
++	if (skb->pkt_type == PACKET_OUTGOING)
++		goto out;
++
+ 	skb = skb_share_check(skb, GFP_ATOMIC);
+ 	if (!skb)
+ 		goto out;
+@@ -283,6 +287,12 @@
+ 	tpriv->pt.type = htons(ETH_P_IP);
+ 	tpriv->pt.func = net_test_loopback_validate;
+ 	tpriv->pt.dev = ndev;
++	/* A bridge port's rx_handler takes the looped frame before a protocol
++	 * handler runs; a tap on the port sees it first.
++	 */
++	if (IS_REACHABLE(CONFIG_NET_DSA) && dsa_user_dev_check(ndev) &&
++	    netif_is_bridge_port(ndev))
++		tpriv->pt.type = htons(ETH_P_ALL);
+ 	tpriv->pt.af_packet_priv = tpriv;
+ 	tpriv->packet = attr;
+ 	dev_add_pack(&tpriv->pt);
