@@ -1,0 +1,26 @@
+. /lib/functions.sh
+
+[ "$(board_name)" = "verizon,cr1000a" ] || exit 0
+
+# The log ring: 128 KB holds a few minutes of a busy boot. 1 MB of 1 GB RAM
+# keeps hours. Only while it is the default, so a user's size is kept.
+case "$(uci -q get system.@system[0].log_size)" in
+""|128)	uci -q set system.@system[0].log_size=1024 ;;
+esac
+
+# odhcpd warns "No default route present, overriding ra_lifetime" at every
+# router advertisement while the WAN has no IPv6, which fills the log.
+# Errors only, when the level is still the package default.
+[ "$(uci -q get dhcp.odhcpd.loglevel)" = 4 ] &&
+	uci -q set dhcp.odhcpd.loglevel=3
+
+uci -q commit system
+uci -q commit dhcp
+
+# Services that can do nothing on this board: it has no UBI volume, and
+# "modem" only serves another board.
+for s in ubihealthd modem; do
+	[ -x /etc/init.d/$s ] && /etc/init.d/$s disable
+done
+
+exit 0

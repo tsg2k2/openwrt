@@ -1,0 +1,20 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# usteer (band steering) ships installed but off: once running it moves
+# clients between the radios (band_steering_threshold 5 by default), and the
+# default SSIDs are the same on every band. Turn it on under System ->
+# Startup or `/etc/init.d/usteer enable`. Done once (usteer.@usteer[0].
+# shipped_off marks it), so a user's choice is kept across upgrades.
+case "$board" in
+verizon,cr1000a)
+	[ -x /etc/init.d/usteer ] || exit 0
+	[ -n "$(uci -q get usteer.@usteer[0].shipped_off)" ] && exit 0
+	/etc/init.d/usteer disable
+	uci -q set usteer.@usteer[0].shipped_off=1
+	uci -q commit usteer
+	;;
+esac
+
+exit 0
