@@ -1,0 +1,191 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: runtime switch for the monitor status ring (mon_status)
+
+The monitor status ring is the largest per-PPDU ath11k cost on the host when
+nothing needs monitor data, and the cost is per status buffer, not the TLV parse.
+mon_status selects how much status the MAC writes, at runtime, on every started
+radio: 0 = none (per-station RSSI, rx rate and rx_duration stop updating), 1 =
+the default filter, 2 = a narrow one -- PPDU start/end, user stats and status
+done, data frames only: no MPDU_START (one TLV per MPDU of every A-MPDU) and no
+ACK/BA/trigger PPDUs. Without MPDU_START a PPDU carries no peer id, so the
+station is found by the user stats' AST index (peer->hw_peer_id). Radios in
+monitor mode keep their own filter.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -5324,7 +5324,10 @@
+ 			}
+ 		}
+ 
+-		if (ppdu_info->peer_id == HAL_INVALID_PEERID ||
++		/* mon_status=2 asks for no MPDU_START, the only TLV that carries the
++		 * peer id; the PPDU's user stats carry its AST index instead. */
++		if ((ppdu_info->peer_id == HAL_INVALID_PEERID &&
++		     (!ppdu_info->ast_index || ppdu_info->ast_index == 0xffff)) ||
+ 		    hal_status != HAL_RX_MON_STATUS_PPDU_DONE) {
+ 			dev_kfree_skb_any(skb);
+ 			continue;
+@@ -5332,7 +5335,18 @@
+ 
+ 		rcu_read_lock();
+ 		spin_lock_bh(&ab->base_lock);
+-		peer = ath11k_peer_find_by_id(ab, ppdu_info->peer_id);
++		if (ppdu_info->peer_id != HAL_INVALID_PEERID) {
++			peer = ath11k_peer_find_by_id(ab, ppdu_info->peer_id);
++		} else {
++			struct ath11k_peer *p;
++
++			peer = NULL;
++			list_for_each_entry(p, &ab->peers, list)
++				if (p->hw_peer_id == ppdu_info->ast_index && p->sta) {
++					peer = p;
++					break;
++				}
++		}
+ 
+ 		if (!peer || !peer->sta) {
+ 			ath11k_dbg(ab, ATH11K_DBG_DATA,
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -6591,6 +6591,8 @@
+ 	ath11k_mgmt_over_wmi_tx_purge(ar);
+ }
+ 
++static unsigned int ath11k_mon_status;	/* mon_status, defined with its setter below */
++
+ static int ath11k_mac_config_mon_status_default(struct ath11k *ar, bool enable)
+ {
+ 	struct htt_rx_ring_tlv_filter tlv_filter = {};
+@@ -6600,6 +6602,16 @@
+ 
+ 	if (enable) {
+ 		tlv_filter = ath11k_mac_mon_status_filter_default;
++		if (READ_ONCE(ath11k_mon_status) == 2) {
++			tlv_filter.rx_filter = HTT_RX_FILTER_TLV_FLAGS_PPDU_START |
++					       HTT_RX_FILTER_TLV_FLAGS_PPDU_END |
++					       HTT_RX_FILTER_TLV_FLAGS_PPDU_END_USER_STATS |
++					       HTT_RX_FILTER_TLV_FLAGS_PPDU_END_STATUS_DONE;
++			tlv_filter.pkt_filter_flags0 = 0;
++			tlv_filter.pkt_filter_flags1 = 0;
++			tlv_filter.pkt_filter_flags2 = 0;
++			tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_FILTER_FLASG3;
++		}
+ 		if (ath11k_debugfs_rx_filter(ar))
+ 			tlv_filter.rx_filter = ath11k_debugfs_rx_filter(ar);
+ 	}
+@@ -6620,6 +6632,80 @@
+ 	return ret;
+ }
+ 
++/* The monitor status ring feeds per-PPDU RSSI, rx rate and rx_duration into the
++ * station stats; it is the largest ath11k cost left on the host under the NSS
++ * offload (~45 % of a CPU summed over the radios at 3.4 G, 2026-09-27), and the cost
++ * is per status BUFFER (unmap, replace, NAPI), not the parse: parsing one buffer in
++ * 64 saved 4 points of it. So the lever is how much status the MAC writes.
++ * mon_status=0 clears the filter on every started radio at the price of those stats;
++ * 1 is the default filter; 2 is the narrow one: no MPDU_START (one TLV per MPDU of
++ * every A-MPDU; dp_rx.c then finds the station by the user stats' AST index) and data
++ * frames only (no ACK/BA/trigger PPDUs). A radio in monitor mode keeps its own filter.
++ */
++static unsigned int ath11k_mon_status = 1;
++static struct ath11k *ath11k_mon_ars[8];
++static DEFINE_MUTEX(ath11k_mon_lock);
++
++static int ath11k_mac_config_mon_status_default(struct ath11k *ar, bool enable);
++
++static void ath11k_mon_status_apply(struct ath11k *ar)
++{
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (ar->state != ATH11K_STATE_ON ||
++	    test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags))
++		return;
++	ret = ath11k_mac_config_mon_status_default(ar, READ_ONCE(ath11k_mon_status) != 0);
++	if (ret)
++		ath11k_warn(ar->ab, "mon_status=%u: filter setup failed %d\n",
++			    READ_ONCE(ath11k_mon_status), ret);
++}
++
++static int ath11k_mon_status_set(const char *val, const struct kernel_param *kp)
++{
++	int i, ret;
++
++	ret = param_set_uint(val, kp);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ath11k_mon_lock);
++	for (i = 0; i < ARRAY_SIZE(ath11k_mon_ars); i++) {
++		struct ath11k *ar = ath11k_mon_ars[i];
++
++		if (!ar)
++			continue;
++		mutex_lock(&ar->conf_mutex);
++		ath11k_mon_status_apply(ar);
++		mutex_unlock(&ar->conf_mutex);
++	}
++	mutex_unlock(&ath11k_mon_lock);
++	return 0;
++}
++
++static const struct kernel_param_ops ath11k_mon_status_ops = {
++	.set = ath11k_mon_status_set,
++	.get = param_get_uint,
++};
++module_param_cb(mon_status, &ath11k_mon_status_ops, &ath11k_mon_status, 0644);
++MODULE_PARM_DESC(mon_status, "Monitor status ring for per-PPDU RSSI/rate/airtime stats: 0 = off, 1 = default filter, 2 = narrow filter (no per-MPDU TLVs, data frames only)");
++
++static void ath11k_mon_ar_track(struct ath11k *ar, bool add)
++{
++	int i;
++
++	mutex_lock(&ath11k_mon_lock);
++	for (i = 0; i < ARRAY_SIZE(ath11k_mon_ars); i++) {
++		if (add ? !ath11k_mon_ars[i] : ath11k_mon_ars[i] == ar) {
++			ath11k_mon_ars[i] = add ? ar : NULL;
++			break;
++		}
++	}
++	mutex_unlock(&ath11k_mon_lock);
++}
++
+ static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
+ {
+ 	int recovery_start_count;
+@@ -6688,6 +6774,7 @@
+ 		goto err;
+ 	}
+ 
++
+ 	if (test_bit(WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT, ar->wmi->wmi_ab->svc_map)) {
+ 		ret = ath11k_wmi_scan_prob_req_oui(ar, ar->mac_addr);
+ 		if (ret) {
+@@ -6740,7 +6827,7 @@
+ 	/* Configure monitor status ring with default rx_filter to get rx status
+ 	 * such as rssi, rx_duration.
+ 	 */
+-	ret = ath11k_mac_config_mon_status_default(ar, true);
++	ret = ath11k_mac_config_mon_status_default(ar, !!READ_ONCE(ath11k_mon_status));
+ 	if (ret) {
+ 		ath11k_err(ab, "failed to configure monitor status ring with default rx_filter: (%d)\n",
+ 			   ret);
+@@ -6764,6 +6851,7 @@
+ 
+ 	rcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],
+ 			   &ab->pdevs[ar->pdev_idx]);
++	ath11k_mon_ar_track(ar, true);
+ 
+ 	return 0;
+ 
+@@ -6782,6 +6870,7 @@
+ 	int ret;
+ 
+ 	ath11k_mac_drain_tx(ar);
++	ath11k_mon_ar_track(ar, false);
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 	ret = ath11k_mac_config_mon_status_default(ar, false);

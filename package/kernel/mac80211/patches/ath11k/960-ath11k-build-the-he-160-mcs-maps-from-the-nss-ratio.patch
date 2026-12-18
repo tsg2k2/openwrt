@@ -1,0 +1,103 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: build the HE 160 / 80+80 MCS maps from the firmware's NSS ratio
+
+The IPQ8074 5 GHz radio is 4x4 at 80 MHz but 2x2 at 160 MHz (160 is two bonded
+80 MHz halves), and the firmware says so: nss_ratio_info = WMI_NSS_RATIO_1BY2_NSS.
+ath11k applies that only to the per-peer RX NSS override; ath11k_mac_set_hemcsmap()
+copies the 80 MHz map into the 160 and 80+80 maps verbatim, so the board advertises
+"160 MHz: 1-4 streams". A 4x4 peer (a second CR1000A as a STA) believes it and picks
+4SS@160: measured at -36 dBm, 2SS passes 10/10, 3SS and 4SS 0/10 in both
+directions; at 80 MHz 4SS passes.
+
+Build the 160 / 80+80 maps with the streams the ratio allows -- half for 1:2,
+three quarters for 3:4, never fewer than one -- on AP and STA alike. The per-peer
+ath11k_get_nss_160mhz() still warns "not supported" for 3:4 and returns 0; that is
+left alone here.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -5923,36 +5923,72 @@
+ 				    struct ieee80211_sta_he_cap *he_cap,
+ 				    int band)
+ {
+-	u16 txmcs_map, rxmcs_map;
+-	u32 i;
++	u16 txmcs_map, rxmcs_map, txmcs_map_160, rxmcs_map_160;
++	u32 i, ntx = 0, nrx = 0, ntx_160, nrx_160;
+ 
+ 	rxmcs_map = 0;
+ 	txmcs_map = 0;
+ 	for (i = 0; i < 8; i++) {
+ 		if (i < ar->num_tx_chains &&
+-		    (ar->cfg_tx_chainmask >> cap->tx_chain_mask_shift) & BIT(i))
++		    (ar->cfg_tx_chainmask >> cap->tx_chain_mask_shift) & BIT(i)) {
+ 			txmcs_map |= IEEE80211_HE_MCS_SUPPORT_0_11 << (i * 2);
+-		else
++			ntx++;
++		} else {
+ 			txmcs_map |= IEEE80211_HE_MCS_NOT_SUPPORTED << (i * 2);
++		}
+ 
+ 		if (i < ar->num_rx_chains &&
+-		    (ar->cfg_rx_chainmask >> cap->tx_chain_mask_shift) & BIT(i))
++		    (ar->cfg_rx_chainmask >> cap->tx_chain_mask_shift) & BIT(i)) {
+ 			rxmcs_map |= IEEE80211_HE_MCS_SUPPORT_0_11 << (i * 2);
+-		else
++			nrx++;
++		} else {
+ 			rxmcs_map |= IEEE80211_HE_MCS_NOT_SUPPORTED << (i * 2);
++		}
++	}
++	/* 160 / 80+80 MHz: half the streams when the firmware reports the 1:2 NSS
++	 * ratio -- the IPQ8074 5 GHz radio bonds two 80 MHz halves, 4x4 at 80 is
++	 * 2x2 at 160 -- the same ratio ath11k_get_nss_160mhz() applies per peer.
++	 * Copying the 80 MHz map here advertised "160 MHz: 1-4 streams" and a 4x4
++	 * peer then transmitted 4SS@160, which this radio cannot receive (silicon,
++	 * two IPQ8074A boards, 2026-09-25). Never fewer than one stream. */
++	ntx_160 = ntx;
++	nrx_160 = nrx;
++	if (cap->nss_ratio_enabled) {
++		switch (cap->nss_ratio_info) {
++		case WMI_NSS_RATIO_1BY2_NSS:
++			ntx_160 = max_t(u32, ntx >> 1, 1);
++			nrx_160 = max_t(u32, nrx >> 1, 1);
++			break;
++		case WMI_NSS_RATIO_3BY4_NSS:
++			/* a 3:4 part (4x4 at 80 = 3x3 at 160): without this it re-advertised
++			 * the full 80 MHz map at 160, the very defect above (9999995) */
++			ntx_160 = max_t(u32, (ntx * 3) / 4, 1);
++			nrx_160 = max_t(u32, (nrx * 3) / 4, 1);
++			break;
++		default:
++			break;
++		}
++	}
++	txmcs_map_160 = 0;
++	rxmcs_map_160 = 0;
++	for (i = 0; i < 8; i++) {
++		txmcs_map_160 |= (i < ntx_160 ? IEEE80211_HE_MCS_SUPPORT_0_11 :
++				  IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
++		rxmcs_map_160 |= (i < nrx_160 ? IEEE80211_HE_MCS_SUPPORT_0_11 :
++				  IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
+ 	}
+ 	he_cap->he_mcs_nss_supp.rx_mcs_80 =
+ 		cpu_to_le16(rxmcs_map & 0xffff);
+ 	he_cap->he_mcs_nss_supp.tx_mcs_80 =
+ 		cpu_to_le16(txmcs_map & 0xffff);
+ 	he_cap->he_mcs_nss_supp.rx_mcs_160 =
+-		cpu_to_le16(rxmcs_map & 0xffff);
++		cpu_to_le16(rxmcs_map_160 & 0xffff);
+ 	he_cap->he_mcs_nss_supp.tx_mcs_160 =
+-		cpu_to_le16(txmcs_map & 0xffff);
++		cpu_to_le16(txmcs_map_160 & 0xffff);
+ 	he_cap->he_mcs_nss_supp.rx_mcs_80p80 =
+-		cpu_to_le16(rxmcs_map & 0xffff);
++		cpu_to_le16(rxmcs_map_160 & 0xffff);
+ 	he_cap->he_mcs_nss_supp.tx_mcs_80p80 =
+-		cpu_to_le16(txmcs_map & 0xffff);
++		cpu_to_le16(txmcs_map_160 & 0xffff);
+ }
+ 
+ static int ath11k_mac_copy_he_cap(struct ath11k *ar,

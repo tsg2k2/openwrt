@@ -1,0 +1,46 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: the monitor status reap leaves a torn-down ring alone
+
+A queued NAPI poll can outlive the DP teardown a WCSS remoteproc restart
+performs. The pdev may no longer be attached (ar is NULL), and the status ring
+may be deinitialised with its tp_addr NULL, which ath11k_hal_srng_access_begin()
+dereferences unconditionally: "kernel read from unreadable memory at virtual
+address 0" in softirq context, which is fatal. Return early in both cases.
+
+This narrows but does not close the race: ath11k_hal_srng_deinit() clears the
+flag without srng->lock.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -3067,6 +3067,10 @@
+ 	int num_buffs_reaped = 0;
+ 
+ 	ar = ab->pdevs[ath11k_hw_mac_id_to_pdev_id(&ab->hw_params, mac_id)].ar;
++	/* A queued NAPI poll can outlive the DP teardown that a WCSS remoteproc
++	 * restart performs, so the pdev is not guaranteed to be attached here. */
++	if (!ar)
++		return 0;
+ 	dp = &ar->dp;
+ 	pmon = &dp->mon_data;
+ 	srng_id = ath11k_hw_mac_id_to_srng_id(&ab->hw_params, mac_id);
+@@ -3076,6 +3080,18 @@
+ 
+ 	spin_lock_bh(&srng->lock);
+ 
++	/* Torn down (or not yet set up) for a firmware restart: the struct is
++	 * still mapped but u.src_ring.tp_addr is NULL, and
++	 * ath11k_hal_srng_access_begin() dereferences it unconditionally ->
++	 * "kernel read from unreadable memory at virtual address 0" in softirq
++	 * context, which is fatal. Narrows but does not fully close the race:
++	 * ath11k_hal_srng_deinit() clears the flag without srng->lock.
++	 */
++	if (!srng->initialized) {
++		spin_unlock_bh(&srng->lock);
++		return 0;
++	}
++
+ 	ath11k_hal_srng_access_begin(ab, srng);
+ 	while (*budget) {
+ 		*budget -= 1;

@@ -1,0 +1,50 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: wifi: mac80211: keep a driver's inactive_time in sta_set_sinfo
+
+sta_set_sinfo() calls the driver's sta_statistics and then overwrites
+inactive_time from last_rx/last_ack unconditionally, so a driver can
+never report one. A driver whose datapath bypasses mac80211 for a station
+-- an offload engine forwards its frames, and mac80211 sees none of them --
+knows the station's last activity better than last_rx does, which would
+have hostapd age an active station out. Keep the driver's value when it
+set NL80211_STA_INFO_INACTIVE_TIME, and fill it from last_rx otherwise,
+as before.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -3136,6 +3136,7 @@ void sta_set_sinfo(struct sta_info *sta,
+ 	u32 thr = 0;
+ 	int i, ac, cpu;
+ 	struct ieee80211_sta_rx_stats *last_rxstats;
++	bool drv_inactive;
+ 
+ 	last_rxstats = sta_get_last_rx_stats(sta, -1);
+ 
+@@ -3149,6 +3150,11 @@ void sta_set_sinfo(struct sta_info *sta,
+ 		sinfo->rx_beacon = sdata->deflink.u.mgd.count_beacon_signal;
+ 
+ 	drv_sta_statistics(local, sdata, &sta->sta, sinfo);
++	/* a driver whose datapath bypasses mac80211 for a station (an offload engine
++	 * forwards its frames) knows the station's last activity better than
++	 * last_rx does: keep its inactive_time when it reports one
++	 */
++	drv_inactive = !!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME));
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
+ 			 BIT_ULL(NL80211_STA_INFO_STA_FLAGS) |
+ 			 BIT_ULL(NL80211_STA_INFO_BSS_PARAM) |
+@@ -3164,9 +3170,10 @@ void sta_set_sinfo(struct sta_info *sta,
+ 
+ 	sinfo->connected_time = ktime_get_seconds() - sta->last_connected;
+ 	sinfo->assoc_at = sta->assoc_at;
+-	sinfo->inactive_time =
+-		jiffies_delta_to_msecs(jiffies -
+-				       ieee80211_sta_last_active(sta, -1));
++	if (!drv_inactive)
++		sinfo->inactive_time =
++			jiffies_delta_to_msecs(jiffies -
++					       ieee80211_sta_last_active(sta, -1));
+ 
+ 	if (!(sinfo->filled & (BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
+ 			       BIT_ULL(NL80211_STA_INFO_TX_BYTES)))) {

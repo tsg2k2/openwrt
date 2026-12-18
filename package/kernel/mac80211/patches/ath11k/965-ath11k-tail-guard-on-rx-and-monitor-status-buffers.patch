@@ -1,0 +1,372 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: tail guard on RX and monitor status buffers
+
+skb_shared_info sits right after an RX buffer's data area, and after the 128-byte
+alignment pull the MAC's 2048-byte write can end a byte or two before it. Allocate
+a guard band (256 bytes on the RX data ring, 2048 on the monitor status ring),
+poison it, and check its last byte when the buffer comes back: a damaged guard is
+counted and reported where it is attributable instead of faulting later in
+skb_release_data(). The RX data ring allocates through one helper,
+ath11k_dp_rx_alloc_guarded_skb().
+
+On the monitor status ring a guard damaged to its last byte, or a
+skb_shared_info that does not look like a fresh linear buffer's (nr_frags,
+frag_list, dataref), means freeing the skb would fault: such a buffer is
+unmapped, taken out of the idr and leaked. At the mac80211 handover an skb with a
+NULL head or a tail past its end is refused, and leaked, for the same reason.
+
+soc_dp_stats: "RX buf overrun", "Mon status overrun", "Mon status bad shinfo",
+"RX bad skb refused".
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -916,12 +916,32 @@
+ 	 * Same defect and same namespace collision as the monitor status ring
+ 	 * above; acting on one unmaps and frees a buffer still in use. */
+ 	atomic_t rxdma_err_foreign_cookie;
++	/* monitor-status buffers whose tail guard band came back damaged: the MAC wrote
++	 * past the area it was given. Without the guard that write lands on the buffer's
++	 * own skb_shared_info, and the next free faults inside skb_release_data(). */
++	atomic_t mon_status_overrun;
++	/* monitor-status buffers whose skb_shared_info failed a sanity check on the way
++	 * out of the reap loop. Distinct from mon_status_overrun: the guard band was
++	 * INTACT, so nothing ran past this buffer's own tail -- something wrote at the
++	 * shinfo offset directly. Freeing such an skb is a certain fault, so it is
++	 * leaked instead and counted here. */
++	atomic_t mon_status_bad_shinfo;
+ 	/* main REO RX descriptors whose SW_COOKIE named a buf_id whose mapped buffer is
+ 	 * NOT the address the descriptor carries. The hottest path in the driver had no
+ 	 * identity check at all, unlike the monitor-status and RXDMA-err rings; a hit
+ 	 * means the host was about to unmap and parse a DIFFERENT buffer than the one
+ 	 * the MAC filled. */
+ 	atomic_t rx_foreign_cookie;
++	/* RX MSDUs refused at the mac80211 handover because the skb was not sane --
++	 * skb->head NULL, or len/tail past end. A SLUB-debug boot (poison+redzone
++	 * live) reproduced the skb_release_data panic with ZERO slab reports, so the
++	 * victim is NOT a freed object; it is a live, half-built skb. Catch it here,
++	 * where its state is still readable, instead of in whoever frees it later. */
++	atomic_t rx_bad_skb_refused;
++	/* main RX data buffers whose tail guard came back damaged: the MAC wrote past
++	 * the area it was given, and without the guard that write lands on the
++	 * buffer's own skb_shared_info. */
++	atomic_t rx_buf_overrun;
+ };
+ 
+ struct ath11k_msi_user {
+--- a/drivers/net/wireless/ath/ath11k/debugfs.c
++++ b/drivers/net/wireless/ath/ath11k/debugfs.c
+@@ -689,8 +689,16 @@
+ 			 atomic_read(&soc_stats->mon_status_foreign_cookie));
+ 	len += scnprintf(buf + len, size - len, "RXDMA err foreign cookie: %d\n",
+ 			 atomic_read(&soc_stats->rxdma_err_foreign_cookie));
++	len += scnprintf(buf + len, size - len, "Mon status overrun: %d\n",
++			 atomic_read(&soc_stats->mon_status_overrun));
++	len += scnprintf(buf + len, size - len, "Mon status bad shinfo: %d\n",
++			 atomic_read(&soc_stats->mon_status_bad_shinfo));
+ 	len += scnprintf(buf + len, size - len, "RX foreign cookie: %d\n",
+ 			 atomic_read(&soc_stats->rx_foreign_cookie));
++	len += scnprintf(buf + len, size - len, "RX bad skb refused: %d\n",
++			 atomic_read(&soc_stats->rx_bad_skb_refused));
++	len += scnprintf(buf + len, size - len, "RX buf overrun: %d\n",
++			 atomic_read(&soc_stats->rx_buf_overrun));
+ 	len += scnprintf(buf + len, size - len, "RXDMA errors:\n");
+ 	for (i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX; i++)
+ 		len += scnprintf(buf + len, size - len, "%s: %u\n",
+--- a/drivers/net/wireless/ath/ath11k/dp.h
++++ b/drivers/net/wireless/ath/ath11k/dp.h
+@@ -230,6 +230,45 @@
+ #define	DP_RX_BUFFER_SIZE_LITE  1024
+ #define DP_RX_BUFFER_ALIGN_SIZE	128
+ 
++/* ★ MONITOR-STATUS TAIL GUARD.
++ * struct skb_shared_info lives at skb->head + skb->end, i.e. immediately after the
++ * data area. A monitor-status buffer is allocated as DP_RX_BUFFER_SIZE (2048) +
++ * DP_RX_BUFFER_ALIGN_SIZE (128) and then skb_pull()ed forward by up to 127 bytes to
++ * reach 128-byte alignment, so the usable area can be as little as 2049 bytes -- the
++ * MAC's 2048-byte status write ends within a byte or two of shinfo. If a PPDU status
++ * TLV stream ever runs past the programmed size there is nothing between it and
++ * shinfo, and the next kfree_skb faults inside skb_release_data(). That is exactly
++ * the panic signature we keep capturing on this ring.
++ * Add a guard band: allocate this much extra, fill it with a poison pattern, and check
++ * the pattern when the buffer comes back. The guard both DETECTS the overrun (counted,
++ * so it cannot be invisible) and absorbs it, keeping shinfo out of the MAC's reach. */
++/* ★ 2048, NOT 256 (silicon 2026-09-09/10). At 256 this guard fired exactly once and
++ * the damage reached its LAST byte, so shinfo was hit anyway and the band told us only
++ * "the overrun is >= 256 bytes" -- it could not separate the two candidate writers:
++ *   a write that RAN LONG past the 2048 the ring was programmed with, or
++ *   a write landing AT the shinfo offset from a wrong address (no overrun at all).
++ * A 2 KB band separates them by construction. It puts shinfo 2 KB beyond the end of
++ * the MAC's window, so an overrun can no longer reach shinfo at all: after this,
++ * damaged poison means "ran long, and by how far" (999-95 reports where it starts),
++ * while a corrupt shinfo with the band PRISTINE can only be an external write to that
++ * address -- which is a wild pointer, not a length bug. Either outcome halves the
++ * search space, and neither is available at 256.
++ * Cost is 2 KB per monitor-status buffer against a ring of DP_RXDMA_REFILL_RING_SIZE
++ * entries -- a few hundred KB, for the one ring that has ever caught this in the act. */
++#define ATH11K_MON_STATUS_GUARD		2048
++/* ★ SAME GUARD ON THE MAIN RX DATA RING. struct skb_shared_info lives at
++ * skb->head + skb->end, immediately after the data area, and the main refill
++ * buffer has exactly the monitor ring's geometry: dev_alloc_skb(2048 + 128)
++ * then an alignment skb_pull of up to 127 bytes, then dma_map of the whole
++ * remaining tailroom. So the MAC's write ends within a byte or two of shinfo.
++ * Silicon 2026-09-07: the recurring panic is a corrupt shinfo on a DATA skb --
++ * one capture faults in skb_release_data+0x178 -> kfree_skb_list_reason on a
++ * garbage shinfo->frag_list, others compute a near-NULL skb_shinfo(). A
++ * SLUB-debug boot found nothing, which fits exactly: shinfo sits INSIDE a live
++ * allocation, so an intra-object overrun is invisible to SLUB. */
++#define ATH11K_RX_BUF_GUARD		256
++#define ATH11K_MON_STATUS_GUARD_POISON	0x5au
++
+ #define DP_RXDMA_BUF_COOKIE_BUF_ID	GENMASK(17, 0)
+ #define DP_RXDMA_BUF_COOKIE_PDEV_ID	GENMASK(20, 18)
+ 
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -340,6 +340,33 @@
+ 	return -ETIMEDOUT;
+ }
+ 
++
++/* ★ ONE RX BUFFER ALLOCATOR. Every SW2RXDMA buffer -- the host replenish, the
++ * spare pool handed to the fw through the rbr ring, and the replacement an exception drain writes
++ * back into its slot -- is later reaped by the same code, which checks the ATH11K_RX_BUF_GUARD
++ * tail for the poison. The exception replacement used to be allocated without the guard: every
++ * excepted frame swapped a guarded buffer for an unguarded one, and when such a buffer was reaped
++ * natively (auto-quiesce window) the guard test read an uninitialised byte past the data --
++ * spurious rx_buf_overrun warnings, and the overrun protection eroded with every exception.
++ * Aligned, guard-poisoned, not yet mapped. */
++static struct sk_buff *ath11k_dp_rx_alloc_guarded_skb(void)
++{
++	struct sk_buff *skb;
++
++	/* ★ TAIL GUARD: keep skb_shared_info out of the MAC's reach and make an
++	 * overrun detectable at reap instead of as a fault in a later free. */
++	skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE +
++			    ATH11K_RX_BUF_GUARD);
++	if (!skb)
++		return NULL;
++	if (!IS_ALIGNED((unsigned long)skb->data, DP_RX_BUFFER_ALIGN_SIZE))
++		skb_pull(skb, PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
++			      skb->data);
++	memset(skb->data + skb_tailroom(skb) - ATH11K_RX_BUF_GUARD,
++	       ATH11K_MON_STATUS_GUARD_POISON, ATH11K_RX_BUF_GUARD);
++	return skb;
++}
++
+ /* Returns number of Rx buffers replenished */
+ int ath11k_dp_rxbufs_replenish(struct ath11k_base *ab, int mac_id,
+ 			       struct dp_rxdma_ring *rx_ring,
+@@ -371,18 +398,10 @@
+ 	num_remain = req_entries;
+ 
+ 	while (num_remain > 0) {
+-		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+-				    DP_RX_BUFFER_ALIGN_SIZE);
++		skb = ath11k_dp_rx_alloc_guarded_skb();
+ 		if (!skb)
+ 			break;
+ 
+-		if (!IS_ALIGNED((unsigned long)skb->data,
+-				DP_RX_BUFFER_ALIGN_SIZE)) {
+-			skb_pull(skb,
+-				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+-				 skb->data);
+-		}
+-
+ 		paddr = dma_map_single(ab->dev, skb->data,
+ 				       skb->len + skb_tailroom(skb),
+ 				       DMA_FROM_DEVICE);
+@@ -2500,6 +2519,31 @@
+ 	    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))
+ 		rx_status->flag |= RX_FLAG_8023;
+ 
++	/* ★ LAST GATE BEFORE mac80211 (2026-09-07). Every capture of this box's
++	 * recurring panic faults inside skb_release_data() computing skb_shinfo(),
++	 * i.e. skb->head + skb->end, with the fault address ~NULL -- so skb->head
++	 * had gone to ZERO. A SLUB-debug boot (poison + redzone + store_user all
++	 * verified live on the skbuff caches) reproduced it with ZERO slab reports,
++	 * which rules out a use-after-free: a freed object would carry 0x6b poison,
++	 * not zeros, and the redzone check would have fired. So the skb is LIVE and
++	 * half-built, and the panic lands on whoever frees it next -- six different
++	 * freers so far, none of them the culprit.
++	 *
++	 * Check it here, at the handover, where the producing path is still on the
++	 * stack. Refuse rather than deliver: a bad skb cannot be freed safely either
++	 * (kfree_skb would walk the same broken shinfo), so drop the reference and
++	 * leak it deliberately -- at the observed rate of roughly one per 900 s that
++	 * is nothing, and it converts a panic into a counted, attributable event. */
++	if (unlikely(!msdu->head || skb_tail_pointer(msdu) > skb_end_pointer(msdu))) {
++		atomic_inc(&ar->ab->soc_stats.rx_bad_skb_refused);
++		ath11k_warn(ar->ab,
++			    "REFUSED malformed rx skb at mac80211 handover: skb=%p head=%p data=%p len=%u data_len=%u end=%u decap=%d (total %d) -- leaked deliberately, freeing it would fault in skb_release_data\n",
++			    msdu, msdu->head, msdu->data, msdu->len, msdu->data_len,
++			    (unsigned int)msdu->end, decap,
++			    atomic_read(&ar->ab->soc_stats.rx_bad_skb_refused));
++		return;
++	}
++
+ 	ieee80211_rx_napi(ar->hw, pubsta, msdu, napi);
+ }
+ 
+@@ -2748,6 +2792,23 @@
+ 				 msdu->len + skb_tailroom(msdu),
+ 				 DMA_FROM_DEVICE);
+ 
++		/* ★ Did the MAC write past the buffer it was given? The guard band is
++		 * poison the hardware has no reason to touch, and it sits between the
++		 * data area and this buffer's own skb_shared_info. Damaged poison means
++		 * shinfo would have been the next thing overwritten -- which is the
++		 * skb_release_data() panic this box takes under bidirectional load
++		 * (corrupt shinfo->frag_list, or a near-NULL skb_shinfo()). Report it
++		 * here, where it is attributable, rather than in whoever frees the skb
++		 * later; the frame itself is still usable, its data is at the head. */
++		if (unlikely(((const u8 *)msdu->data)[skb_tailroom(msdu) - 1] !=
++			     ATH11K_MON_STATUS_GUARD_POISON)) {
++			atomic_inc(&ab->soc_stats.rx_buf_overrun);
++			ath11k_warn(ab,
++				    "RX buffer overran its %d-byte tail guard (buf_id %d pdev %d, total %d) -- the MAC wrote past the buffer and would have hit skb_shared_info\n",
++				    ATH11K_RX_BUF_GUARD, buf_id, mac_id,
++				    atomic_read(&ab->soc_stats.rx_buf_overrun));
++		}
++
+ 		num_buffs_reaped[mac_id]++;
+ 
+ 		push_reason = FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON,
+@@ -2906,8 +2967,14 @@
+ 	struct sk_buff *skb;
+ 	dma_addr_t paddr;
+ 
++	/* ★ TAIL GUARD (see ATH11K_MON_STATUS_GUARD in dp.h): skb_shared_info sits
++	 * immediately after the data area, and the 128-byte alignment pull below can
++	 * leave as little as one spare byte after the MAC's 2048-byte status write.
++	 * Allocate a guard band so an overrun lands on poison instead of on shinfo,
++	 * and so it can be DETECTED at reap rather than as a fault in a later free. */
+ 	skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+-			    DP_RX_BUFFER_ALIGN_SIZE);
++			    DP_RX_BUFFER_ALIGN_SIZE +
++			    ATH11K_MON_STATUS_GUARD);
+ 
+ 	if (!skb)
+ 		goto fail_alloc_skb;
+@@ -2918,6 +2985,11 @@
+ 			 skb->data);
+ 	}
+ 
++	/* poison the last ATH11K_MON_STATUS_GUARD bytes of the usable area; the MAC
++	 * has no business writing there. Checked in the reap loop. */
++	memset(skb->data + skb_tailroom(skb) - ATH11K_MON_STATUS_GUARD,
++	       ATH11K_MON_STATUS_GUARD_POISON, ATH11K_MON_STATUS_GUARD);
++
+ 	paddr = dma_map_single(ab->dev, skb->data,
+ 			       skb->len + skb_tailroom(skb),
+ 			       DMA_FROM_DEVICE);
+@@ -3190,6 +3262,107 @@
+ 						skb->len + skb_tailroom(skb),
+ 						DMA_FROM_DEVICE);
+ 
++			/* ★ Did the MAC write past the area it was given? The guard band
++			 * is poison the hardware never has a reason to touch. Damaged
++			 * poison means this buffer's own skb_shared_info would have been
++			 * the next thing overwritten if the guard were not there -- which
++			 * is the skb_release_data() panic we keep capturing on this ring.
++			 * Report it here, where it is attributable, instead of as a fault
++			 * in whoever frees the skb later. The buffer is still safe to use:
++			 * the status TLVs live at the head.
++			 *
++			 * ★ UNLESS THE DAMAGE REACHES THE LAST BYTE (silicon 2026-09-09).
++			 * The band is only an absorber for a write that stops inside it.
++			 * The one overrun this has ever caught went through all 256 bytes
++			 * and into skb_shared_info, and the next line in that log was the
++			 * panic -- skb_release_data() walking a shinfo whose pointer read
++			 * 90f6a6b7807d22ae, a value between the user and kernel ranges.
++			 * So when the byte adjacent to shinfo is gone, this skb must never
++			 * be freed: that is not a risk, it is a certain fault in softirq
++			 * context. Unmap it, take it out of the idr, and leave the
++			 * allocation unreferenced -- move_next replenishes a fresh buffer
++			 * exactly as it does for every other skipped descriptor. One
++			 * leaked 2.3 KB buffer beats a dead box. */
++			if (unlikely(((const u8 *)skb->data)[skb_tailroom(skb) - 1] !=
++				     ATH11K_MON_STATUS_GUARD_POISON)) {
++				const u8 *guard = (const u8 *)skb->data +
++						  skb_tailroom(skb) -
++						  ATH11K_MON_STATUS_GUARD;
++				int first = ATH11K_MON_STATUS_GUARD - 1;
++				int i;
++
++				/* how far into the band the write began: a TLV stream a
++				 * few bytes long leaves most of the poison intact, a
++				 * whole second status write clears all of it. Only on
++				 * this path, so the hot loop still costs one compare. */
++				for (i = 0; i < ATH11K_MON_STATUS_GUARD; i++) {
++					if (guard[i] != ATH11K_MON_STATUS_GUARD_POISON) {
++						first = i;
++						break;
++					}
++				}
++
++				atomic_inc(&ab->soc_stats.mon_status_overrun);
++				ath11k_warn(ab,
++					    "mon status buffer overran its %d-byte guard and reached skb_shared_info (buf_id %d, damage starts %d bytes in, total %d) -- leaking this buffer instead of faulting in skb_release_data\n",
++					    ATH11K_MON_STATUS_GUARD, buf_id, first,
++					    atomic_read(&ab->soc_stats.mon_status_overrun));
++
++				spin_lock_bh(&rx_ring->idr_lock);
++				idr_remove(&rx_ring->bufs_idr, buf_id);
++				spin_unlock_bh(&rx_ring->idr_lock);
++				dma_unmap_single(ab->dev, rxcb->paddr,
++						 skb->len + skb_tailroom(skb),
++						 DMA_FROM_DEVICE);
++				/* deliberately NOT dev_kfree_skb_any(skb) */
++				pmon->buf_state = DP_MON_STATUS_REPLINISH;
++				goto move_next;
++			}
++
++			/* ★ AND CHECK shinfo ITSELF (silicon 2026-09-09). The guard above
++			 * catches a write that RAN PAST this buffer's data area. The panic
++			 * at 1718 s did not do that: the guard band came back pristine and
++			 * skb_shared_info was garbage anyway (skb_release_data walked
++			 * 0000aa663f001088). So the corruption does not always arrive
++			 * through this buffer's own tail -- something writes AT the shinfo
++			 * offset. A tail guard can never see that, but shinfo can be read
++			 * and judged, and it is highly constrained here: a monitor-status
++			 * buffer is freshly allocated, linear, never cloned and never
++			 * fragmented, so nr_frags and frag_list must be 0/NULL and dataref
++			 * must be exactly 1. Every one of those is a field that
++			 * skb_release_data dereferences, which is why a wrong value there
++			 * is fatal rather than merely wrong.
++			 * Refuse to free it -- unmap, drop it from the idr, leave the
++			 * allocation unreferenced -- and print what the garbage looks like:
++			 * whether it reads as 802.11 payload, as a status TLV or as a
++			 * pointer is what identifies the writer. */
++			{
++				const struct skb_shared_info *si = skb_shinfo(skb);
++
++				if (unlikely(si->nr_frags || si->frag_list ||
++					     atomic_read(&si->dataref) != 1)) {
++					const u32 *raw = (const u32 *)si;
++
++					atomic_inc(&ab->soc_stats.mon_status_bad_shinfo);
++					ath11k_warn(ab,
++						    "mon status skb_shared_info is corrupt (buf_id %d, nr_frags %u, frag_list %p, dataref %d, total %d) raw %08x %08x %08x %08x -- leaking this buffer instead of faulting in skb_release_data\n",
++						    buf_id, si->nr_frags, si->frag_list,
++						    atomic_read(&si->dataref),
++						    atomic_read(&ab->soc_stats.mon_status_bad_shinfo),
++						    raw[0], raw[1], raw[2], raw[3]);
++
++					spin_lock_bh(&rx_ring->idr_lock);
++					idr_remove(&rx_ring->bufs_idr, buf_id);
++					spin_unlock_bh(&rx_ring->idr_lock);
++					dma_unmap_single(ab->dev, rxcb->paddr,
++							 skb->len + skb_tailroom(skb),
++							 DMA_FROM_DEVICE);
++					/* deliberately NOT dev_kfree_skb_any(skb) */
++					pmon->buf_state = DP_MON_STATUS_REPLINISH;
++					goto move_next;
++				}
++			}
++
+ 			tlv = (struct hal_tlv_hdr *)skb->data;
+ 			if (FIELD_GET(HAL_TLV_HDR_TAG, tlv->tl) !=
+ 					HAL_RX_STATUS_BUFFER_DONE) {

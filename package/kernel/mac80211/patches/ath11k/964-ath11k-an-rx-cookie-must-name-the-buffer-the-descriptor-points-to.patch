@@ -1,0 +1,257 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: an RX cookie must name the buffer the descriptor points to
+
+buf_id is an index into an idr, not proof of which buffer a descriptor names. A
+cookie that was re-bound after the descriptor was written does not miss the
+lookup, it hits a live, unrelated entry, and the code then unmaps and parses the
+wrong buffer. On silicon that showed as "invalid msdu len" / "msdu_done bit in
+attention is not set" bursts, once followed by a panic in skb_release_data().
+
+The descriptor carries the buffer's address and the skb remembers the address it
+was mapped at, so compare them before touching the idr, the mapping or the skb --
+in the REO destination reap, the monitor status reap and the RXDMA error path. On
+a mismatch drop the descriptor and leave the entry to its owner: a leaked buffer
+is bounded, a wrong one is not. ath11k_hal_rx_msdu_link_info_get() can now return
+the MSDU addresses, which the RXDMA error path uses.
+
+soc_dp_stats: "RX foreign cookie", "Mon status foreign cookie", "RXDMA err
+foreign cookie".
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -904,6 +904,24 @@
+ 	u32 hal_reo_error[DP_REO_DST_RING_MAX];
+ 	struct ath11k_soc_dp_tx_err_stats tx_err;
+ 	struct ath11k_dp_ring_bp_stats bp_stats;
++	/* mon-status descriptors whose cookie indexed a live entry in this ring's
++	 * idr but named a different buffer address than that entry was mapped at
++	 * -- a cookie from another namespace (main rx_refill idr, or the NSS
++	 * firmware's recycle). Acting on those unmapped and freed buffers that
++	 * were still in use. Nonzero means a cookie namespace is leaking into the
++	 * monitor status ring; the drop itself is safe. */
++	atomic_t mon_status_foreign_cookie;
++	/* rxdma-error MSDUs whose cookie indexed a live entry in this ring's idr
++	 * but named a different buffer address than that entry was mapped at.
++	 * Same defect and same namespace collision as the monitor status ring
++	 * above; acting on one unmaps and frees a buffer still in use. */
++	atomic_t rxdma_err_foreign_cookie;
++	/* main REO RX descriptors whose SW_COOKIE named a buf_id whose mapped buffer is
++	 * NOT the address the descriptor carries. The hottest path in the driver had no
++	 * identity check at all, unlike the monitor-status and RXDMA-err rings; a hit
++	 * means the host was about to unmap and parse a DIFFERENT buffer than the one
++	 * the MAC filled. */
++	atomic_t rx_foreign_cookie;
+ };
+ 
+ struct ath11k_msi_user {
+--- a/drivers/net/wireless/ath/ath11k/debugfs.c
++++ b/drivers/net/wireless/ath/ath11k/debugfs.c
+@@ -683,8 +683,14 @@
+ 	len += scnprintf(buf + len, size - len, "SOC RX STATS:\n\n");
+ 	len += scnprintf(buf + len, size - len, "err ring pkts: %u\n",
+ 			 soc_stats->err_ring_pkts);
+-	len += scnprintf(buf + len, size - len, "Invalid RBM: %u\n\n",
++	len += scnprintf(buf + len, size - len, "Invalid RBM: %u\n",
+ 			 soc_stats->invalid_rbm);
++	len += scnprintf(buf + len, size - len, "Mon status foreign cookie: %d\n",
++			 atomic_read(&soc_stats->mon_status_foreign_cookie));
++	len += scnprintf(buf + len, size - len, "RXDMA err foreign cookie: %d\n",
++			 atomic_read(&soc_stats->rxdma_err_foreign_cookie));
++	len += scnprintf(buf + len, size - len, "RX foreign cookie: %d\n",
++			 atomic_read(&soc_stats->rx_foreign_cookie));
+ 	len += scnprintf(buf + len, size - len, "RXDMA errors:\n");
+ 	for (i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX; i++)
+ 		len += scnprintf(buf + len, size - len, "%s: %u\n",
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -2665,6 +2665,9 @@
+ 	struct ath11k *ar;
+ 	struct hal_reo_dest_ring *desc;
+ 	enum hal_reo_dest_ring_push_reason push_reason;
++	dma_addr_t desc_paddr;
++	u32 desc_cookie;
++	u8 desc_rbm;
+ 	u32 cookie;
+ 	int i;
+ 
+@@ -2701,6 +2704,42 @@
+ 			continue;
+ 		}
+ 
++		/* ★ IDENTITY, BEFORE the idr entry or the mapping is touched.
++		 * This is the driver's hottest reap and it was the ONLY one with no
++		 * such check -- the monitor-status ring got one and so did RXDMA-err,
++		 * for the same reason: buf_id is an INDEX into this idr, not proof of
++		 * WHICH buffer the descriptor names. A cookie that has been re-bound
++		 * since the descriptor was written does not miss, it HITS a live,
++		 * unrelated entry, and everything after this point then acts on the
++		 * wrong buffer -- dma_unmap of a mapping someone else owns, and a
++		 * skb_put() driven by an hal_rx_desc read out of a buffer the MAC
++		 * never wrote.
++		 *
++		 * That last one is visible on silicon and has been dismissed as noise
++		 * for months: the "invalid msdu len 9637" / "msdu len not valid" /
++		 * "msdu_done bit in attention is not set" bursts are what parsing an
++		 * unwritten buffer's descriptor looks like, and on 2026-09-09 such a
++		 * burst ran for a second and then the box died in skb_release_data()
++		 * on a forwarded skb.
++		 *
++		 * paddr is exact and free to compare. On mismatch drop the descriptor
++		 * WITHOUT touching the idr, the mapping or the skb: the entry still
++		 * belongs to whoever the idr says, and the buffer this descriptor
++		 * names is left mapped rather than handed to the stack under the
++		 * wrong identity. A leaked buffer is bounded; a wrong one is not. */
++		ath11k_hal_rx_buf_addr_info_get(&desc->buf_addr_info, &desc_paddr,
++						&desc_cookie, &desc_rbm);
++		rxcb = ATH11K_SKB_RXCB(msdu);
++		if (unlikely(rxcb->paddr != desc_paddr)) {
++			spin_unlock_bh(&rx_ring->idr_lock);
++			atomic_inc(&ab->soc_stats.rx_foreign_cookie);
++			ath11k_warn(ab,
++				    "rx buf_id %d names paddr %pad but the mapped buffer is %pad -- foreign cookie, dropping (total %d)\n",
++				    buf_id, &desc_paddr, &rxcb->paddr,
++				    atomic_read(&ab->soc_stats.rx_foreign_cookie));
++			continue;
++		}
++
+ 		idr_remove(&rx_ring->bufs_idr, buf_id);
+ 		spin_unlock_bh(&rx_ring->idr_lock);
+ 
+@@ -3120,6 +3159,33 @@
+ 
+ 			rxcb = ATH11K_SKB_RXCB(skb);
+ 
++			/* ★ IDENTITY: the descriptor's buffer address must be the one
++			 * this skb was mapped at. buf_id is just an index into THIS
++			 * ring's idr, and the same numeric range is live in the main
++			 * rx_refill idr and in the NSS firmware's recycle, so a cookie
++			 * from another namespace landing here does not miss -- it HITS
++			 * an unrelated, still-live entry. Everything after this point
++			 * then acts on the wrong buffer: dma_sync/dma_unmap of a buffer
++			 * still owned elsewhere, idr_remove of a live id, and finally
++			 * dev_kfree_skb_any() of an skb someone else still holds.
++			 *
++			 * Silicon 2026-09-04 (10048 s into an armed boot): panic at
++			 * skb_release_data+0xe4 <- dev_kfree_skb_any_reason <-
++			 * ath11k_dp_rx_process_mon_status, x0 = 461ca435bb10587c -- a
++			 * freed/reused skb. paddr is exact and free to compare, so use
++			 * it: on mismatch drop the entry WITHOUT touching the idr, the
++			 * mapping or the skb, and let the replenish path refill.
++			 */
++			if (unlikely(rxcb->paddr != paddr)) {
++				atomic_inc(&ab->soc_stats.mon_status_foreign_cookie);
++				ath11k_warn(ab,
++					    "rx monitor status buf_id %d names paddr %pad but the mapped buffer is %pad -- foreign cookie, dropping (total %d)\n",
++					    buf_id, &paddr, &rxcb->paddr,
++					    atomic_read(&ab->soc_stats.mon_status_foreign_cookie));
++				pmon->buf_state = DP_MON_STATUS_REPLINISH;
++				goto move_next;
++			}
++
+ 			dma_sync_single_for_cpu(ab->dev, rxcb->paddr,
+ 						skb->len + skb_tailroom(skb),
+ 						DMA_FROM_DEVICE);
+@@ -3864,7 +3930,7 @@
+ 		link_desc_va = link_desc_banks[desc_bank].vaddr +
+ 			       (paddr - link_desc_banks[desc_bank].paddr);
+ 		ath11k_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus, msdu_cookies,
+-						 &rbm);
++						 NULL, &rbm);
+ 		if (rbm != HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST &&
+ 		    rbm != HAL_RX_BUF_RBM_SW1_BM &&
+ 		    rbm != HAL_RX_BUF_RBM_SW3_BM) {
+@@ -4279,6 +4345,7 @@
+ 	struct dp_link_desc_bank *link_desc_banks = ab->dp.link_desc_banks;
+ 	struct hal_srng *srng;
+ 	u32 msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
++	dma_addr_t msdu_paddrs[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
+ 	enum hal_rx_buf_return_buf_manager rbm;
+ 	enum hal_reo_entr_rxdma_ecode rxdma_err_code;
+ 	struct ath11k_skb_rxcb *rxcb;
+@@ -4318,7 +4385,7 @@
+ 		link_desc_va = link_desc_banks[desc_bank].vaddr +
+ 			       (paddr - link_desc_banks[desc_bank].paddr);
+ 		ath11k_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
+-						 msdu_cookies, &rbm);
++						 msdu_cookies, msdu_paddrs, &rbm);
+ 
+ 		for (i = 0; i < num_msdus; i++) {
+ 			buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID,
+@@ -4333,10 +4400,32 @@
+ 				continue;
+ 			}
+ 
++			rxcb = ATH11K_SKB_RXCB(skb);
++			/* ★ IDENTITY, before anything is unmapped or freed.
++			 * buf_id is only an INDEX into this ring's idr, and the
++			 * same numeric range is live in other pdevs' idrs and in
++			 * the NSS firmware's recycle, so a cookie minted by another
++			 * owner does not miss this lookup -- it HITS a valid but
++			 * wrong entry. The warning above only covers the miss,
++			 * which is exactly why the identical defect in the monitor
++			 * status ring logged nothing for months and then panicked
++			 * in skb_release_data(). The descriptor names the buffer's
++			 * address and the skb remembers the address it was mapped
++			 * at, so one compare settles ownership. On a mismatch leave
++			 * the idr entry, the DMA mapping and the skb exactly as
++			 * they are -- their owner still needs them -- and let
++			 * replenish refill the slot, the same shape as the miss
++			 * path above.
++			 */
++			if (rxcb->paddr != msdu_paddrs[i]) {
++				atomic_inc(&ab->soc_stats.rxdma_err_foreign_cookie);
++				spin_unlock_bh(&rx_ring->idr_lock);
++				continue;
++			}
++
+ 			idr_remove(&rx_ring->bufs_idr, buf_id);
+ 			spin_unlock_bh(&rx_ring->idr_lock);
+ 
+-			rxcb = ATH11K_SKB_RXCB(skb);
+ 			dma_unmap_single(ab->dev, rxcb->paddr,
+ 					 skb->len + skb_tailroom(skb),
+ 					 DMA_FROM_DEVICE);
+--- a/drivers/net/wireless/ath/ath11k/hal_rx.c
++++ b/drivers/net/wireless/ath/ath11k/hal_rx.c
+@@ -291,6 +291,7 @@
+ 
+ void ath11k_hal_rx_msdu_link_info_get(void *link_desc, u32 *num_msdus,
+ 				      u32 *msdu_cookies,
++				      dma_addr_t *msdu_paddrs,
+ 				      enum hal_rx_buf_return_buf_manager *rbm)
+ {
+ 	struct hal_rx_msdu_link *link = link_desc;
+@@ -313,6 +314,21 @@
+ 		}
+ 		*msdu_cookies = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
+ 					  msdu->buf_addr_info.info1);
++		/* ★ The buffer's ADDRESS, which a caller needs to prove that the
++		 * entry a cookie indexes is the entry the descriptor actually
++		 * names. It was being read and thrown away: the cookie just above
++		 * comes out of the very same buf_addr_info. Without it a caller
++		 * can do no better than trust an index that several idrs and the
++		 * NSS firmware's recycle all mint into.
++		 */
++		if (msdu_paddrs) {
++			*msdu_paddrs =
++				(((u64)FIELD_GET(BUFFER_ADDR_INFO1_ADDR,
++						 msdu->buf_addr_info.info1)) << 32) |
++				FIELD_GET(BUFFER_ADDR_INFO0_ADDR,
++					  msdu->buf_addr_info.info0);
++			msdu_paddrs++;
++		}
+ 		msdu_cookies++;
+ 	}
+ }
+--- a/drivers/net/wireless/ath/ath11k/hal_rx.h
++++ b/drivers/net/wireless/ath/ath11k/hal_rx.h
+@@ -487,6 +487,7 @@
+ int ath11k_hal_reo_process_status(u8 *reo_desc, u8 *status);
+ void ath11k_hal_rx_msdu_link_info_get(void *link_desc, u32 *num_msdus,
+ 				      u32 *msdu_cookies,
++				      dma_addr_t *msdu_paddrs,
+ 				      enum hal_rx_buf_return_buf_manager *rbm);
+ void ath11k_hal_rx_msdu_link_desc_set(struct ath11k_base *ab, void *desc,
+ 				      void *link_desc,
