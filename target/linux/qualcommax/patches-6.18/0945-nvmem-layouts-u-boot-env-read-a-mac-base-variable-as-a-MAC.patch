@@ -1,0 +1,31 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: nvmem: layouts: u-boot-env: read a "mac-base" variable as a MAC
+
+Only variables with a known name (ethaddr, eth<N>addr and a few vendor
+names) are read as a MAC address that consumers can offset. Vendors keep
+the board MAC under other names too, such as "baseMAC". Let the device
+tree say so instead of growing the name list: a variable whose node is
+compatible with "mac-base" is read the same way.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/nvmem/layouts/u-boot-env.c
++++ b/drivers/nvmem/layouts/u-boot-env.c
+@@ -124,6 +124,17 @@
+ 			info.read_post_process = u_boot_env_read_post_process_ethaddr;
+ 		}
+ 
++		/*
++		 * A variable whose node is a "mac-base" holds a MAC address too,
++		 * whatever its name: consumers can then add an offset to it.
++		 */
++		if (info.np && of_device_is_compatible(info.np, "mac-base") &&
++		    !info.read_post_process && info.bytes == MAC_ADDR_STR_LEN) {
++			info.raw_len = info.bytes;
++			info.bytes = ETH_ALEN;
++			info.read_post_process = u_boot_env_read_post_process_ethaddr;
++		}
++
+ 		nvmem_add_one_cell(nvmem, &info);
+ 	}
+ 
