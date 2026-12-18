@@ -1,0 +1,55 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: rrdtool: one lock for a librrd that is not thread safe
+
+Without a thread safe librrd (rrdtool 1.0) the plugin serialises its
+calls into the library, but with two locks: rrdtool.c holds one around
+rrd_update and utils/rrdcreate holds another around rrd_create. A write
+thread that creates a file and the queue thread that updates one then
+run inside librrd together. Both entry points parse their arguments
+with getopt, so they share optind, and they share the error string.
+The update fails with "Not enough arguments" or with a path it could
+not open, the create fails with an empty error, and the value is lost.
+
+Share the lock of rrdcreate.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/src/rrdtool.c
++++ b/src/rrdtool.c
+@@ -103,10 +103,6 @@ static int queue_thread_running = 1;
+ static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t queue_cond = PTHREAD_COND_INITIALIZER;
+ 
+-#if !HAVE_THREADSAFE_LIBRRD
+-static pthread_mutex_t librrd_lock = PTHREAD_MUTEX_INITIALIZER;
+-#endif
+-
+ static int do_shutdown;
+ 
+ #if HAVE_THREADSAFE_LIBRRD
+--- a/src/utils/rrdcreate/rrdcreate.c
++++ b/src/utils/rrdcreate/rrdcreate.c
+@@ -58,7 +58,7 @@ static const char *const rra_types[] = {
+ static int rra_types_num = STATIC_ARRAY_SIZE(rra_types);
+ 
+ #if !defined(HAVE_THREADSAFE_LIBRRD)
+-static pthread_mutex_t librrd_lock = PTHREAD_MUTEX_INITIALIZER;
++pthread_mutex_t librrd_lock = PTHREAD_MUTEX_INITIALIZER;
+ #endif
+ 
+ static async_create_file_t *async_creation_list;
+--- a/src/utils/rrdcreate/rrdcreate.h
++++ b/src/utils/rrdcreate/rrdcreate.h
+@@ -31,6 +31,12 @@
+ 
+ #include <stddef.h>
+ 
++#if !HAVE_THREADSAFE_LIBRRD
++#include <pthread.h>
++/* held around every call into a librrd that is not thread safe */
++extern pthread_mutex_t librrd_lock;
++#endif
++
+ struct rrdcreate_config_s {
+   unsigned long stepsize;
+   int heartbeat;
