@@ -5,10 +5,13 @@ PKG_NAME:=ipq-wifi
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL=$(PROJECT_GIT)/project/firmware/qca-wireless.git
-PKG_SOURCE_DATE:=2026-12-12
-PKG_SOURCE_VERSION:=54a48d9628206d41496a09dc935b56c34dd775ea
-PKG_MIRROR_HASH:=9b73577cfd309e056a0f1177e595ca92a40781459726a06f8856d4411c9322dc
+# LOCAL-ONLY OVERRIDE (do not commit): the board-verizon_cr1000a.* files are not
+# yet in upstream qca-wireless, so point at a fork that carries them on top of
+# e20f4c6 (2026-05-18). Revert this hunk before committing/upstreaming.
+PKG_SOURCE_URL=https://github.com/tsg2k2/firmware_qca-wireless.git
+PKG_SOURCE_DATE:=2026-06-03
+PKG_SOURCE_VERSION:=dc633b81912ffe9efb2d52cb89e2017ab64d713c
+PKG_MIRROR_HASH:=fe240c0660b414a5762c5c74ca9387f7a86ef636da4db200eefb2957f20815e1
 PKG_FLAGS:=nonshared
 
 include $(INCLUDE_DIR)/package.mk
@@ -119,6 +122,7 @@ ALLWIFIBOARDS:= \
 	tplink_tl-wa1201-v2 \
 	ubnt_unifi-6-pro \
 	ubnt_utr \
+	verizon_cr1000a \
 	wallys_dr40x9 \
 	wallys_dr5018s \
 	wallys_dr6018s \
@@ -340,6 +344,7 @@ $(eval $(call generate-ipq-wifi-package,tplink_re700x,TP-Link RE700X))
 $(eval $(call generate-ipq-wifi-package,tplink_tl-wa1201-v2,TP-Link TL-WA1201 V2))
 $(eval $(call generate-ipq-wifi-package,ubnt_unifi-6-pro,Ubiquiti UniFi 6 Pro))
 $(eval $(call generate-ipq-wifi-package,ubnt_utr,Ubiquiti UniFi Travel Router))
+$(eval $(call generate-ipq-wifi-package,verizon_cr1000a,Verizon CR1000A))
 $(eval $(call generate-ipq-wifi-package,wallys_dr40x9,Wallys DR40X9))
 $(eval $(call generate-ipq-wifi-package,wallys_dr5018s,Wallys DR5018S))
 $(eval $(call generate-ipq-wifi-package,wallys_dr6018s,Wallys DR6018S))

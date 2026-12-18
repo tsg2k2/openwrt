@@ -1,0 +1,24 @@
+#!/bin/sh
+# The PHY temperature watcher: off until the user turns it on.
+
+[ -e /etc/config/phy_thermal ] && exit 0
+
+touch /etc/config/phy_thermal
+uci -q batch <<EOT
+set phy_thermal.global=global
+set phy_thermal.global.enabled='0'
+set phy_thermal.global.interval='10'
+set phy_thermal.global.offset='5'
+set phy_thermal.global.hysteresis='10'
+set phy_thermal.global.hold='60'
+set phy_thermal.wan=port
+set phy_thermal.wan.enabled='1'
+set phy_thermal.lan10g=port
+set phy_thermal.lan10g.enabled='1'
+set phy_thermal.lan1=port
+set phy_thermal.lan1.enabled='1'
+set phy_thermal.lan2=port
+set phy_thermal.lan2.enabled='1'
+commit phy_thermal
+EOT
+exit 0

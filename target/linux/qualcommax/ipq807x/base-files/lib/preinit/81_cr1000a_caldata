@@ -1,0 +1,21 @@
+# The radios' calibration data is extracted by a firmware hotplug script
+# when ath11k first asks for it. procd runs hotplug scripts one at a time:
+# a slow USB disk being probed at boot can hold the request past its 60 s
+# timeout, and the radios then come up without calibration (no Wi-Fi).
+# Extract it here, after the overlay is mounted and before any hotplug
+# event, so ath11k finds the files. They persist on the overlay.
+
+cr1000a_caldata() {
+	local fw
+
+	[ "$(board_name)" = "verizon,cr1000a" ] || return 0
+
+	for fw in "ath11k/IPQ8074/hw2.0/cal-ahb-c000000.wifi.bin" \
+		  "ath11k/QCN9074/hw1.0/cal-pci-0000:01:00.0.bin"; do
+		[ -e "/lib/firmware/$fw" ] && continue
+		mkdir -p "/lib/firmware/${fw%/*}"
+		FIRMWARE="$fw" /bin/sh /etc/hotplug.d/firmware/11-ath11k-caldata
+	done
+}
+
+boot_hook_add preinit_main cr1000a_caldata

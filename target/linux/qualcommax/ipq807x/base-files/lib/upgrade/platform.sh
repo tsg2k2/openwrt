@@ -164,6 +164,17 @@ platform_pre_upgrade() {
 	esac
 }
 
+# Nothing has been written to the image partitions yet: say why and boot the
+# installed firmware again (do_stage2 would otherwise report success).
+cr1000a_upgrade_failed() {
+	v "sysupgrade failed: $1"
+	sync
+	umount -a
+	reboot -f
+	sleep 5
+	echo b 2>/dev/null >/proc/sysrq-trigger
+}
+
 platform_do_upgrade() {
 	case "$(board_name)" in
 	aliyun,ap8220)
@@ -244,6 +255,50 @@ platform_do_upgrade() {
 	qnap,301w)
 		CI_KERNPART="0:HLOS"
 		CI_ROOTPART="rootfs"
+		emmc_do_upgrade "$1"
+		;;
+	verizon,cr1000a)
+		CI_KERNPART="0:HLOS"
+		CI_ROOTPART="rootfs"
+		# The overlay is the GPT partition rootfs_data (p24, ext4): the
+		# settings go to its start and fstools formats it at boot, so it no
+		# longer moves when the squashfs grows. Stock's own ext4 there is
+		# always replaced (the settings or zeros are written first).
+		CI_DATAPART="rootfs_data"
+		rootpart=$(find_mmc_part "$CI_ROOTPART")
+		mmcblk_hlos=$(find_mmc_part "$CI_KERNPART" | sed -e "s/^\/dev\///")
+		[ -n "$rootpart" ] && [ -n "$mmcblk_hlos" ] || \
+			cr1000a_upgrade_failed "cannot find the $CI_KERNPART or $CI_ROOTPART partition"
+		hlos_start=$(cat /sys/class/block/$mmcblk_hlos/start 2>/dev/null)
+		hlos_size=$(cat /sys/class/block/$mmcblk_hlos/size 2>/dev/null)
+		case "$hlos_start$hlos_size" in
+		""|*[!0-9]*) cr1000a_upgrade_failed "cannot read the $CI_KERNPART geometry" ;;
+		esac
+		hlos_start_hex=$(printf "%X\n" "$hlos_start")
+		hlos_size_hex=$(printf "%X\n" "$hlos_size")
+		# This env chain (raw mmc read of 0:HLOS + bootm) is what boots
+		# the unsigned kernel; U-Boot's built-in bootcmd is the signed
+		# path. 0:APPSBLENV is a single copy with no fallback, so only
+		# rewrite it when a value differs, and then in one write. An env
+		# that cannot be read or written stops the upgrade before the
+		# image partitions are touched.
+		fw_printenv -n bootcmd >/dev/null 2>&1 || \
+			cr1000a_upgrade_failed "cannot read the U-Boot environment"
+		envscript=/tmp/cr1000a-env.txt
+		: > "$envscript"
+		while read -r key val; do
+			[ "$(fw_printenv -n "$key" 2>/dev/null)" = "$val" ] || \
+				echo "$key $val" >> "$envscript"
+		done <<-EOF
+			set_custom_bootargs setenv bootargs console=ttyMSM0,115200n8 root=$rootpart rootwait fstools_overlay_fstype=ext4
+			read_hlos_emmc mmc read 44000000 0x$hlos_start_hex 0x$hlos_size_hex
+			setup_and_boot run set_custom_bootargs;run read_hlos_emmc; bootm 44000000
+			bootcmd run setup_and_boot
+		EOF
+		if [ -s "$envscript" ]; then
+			fw_setenv -s "$envscript" || \
+				cr1000a_upgrade_failed "cannot write the U-Boot environment"
+		fi
 		emmc_do_upgrade "$1"
 		;;
 	redmi,ax6|\
@@ -335,6 +390,7 @@ platform_copy_config() {
 	prpl,haze|\
 	qnap,301w|\
 	spectrum,sax1v1k|\
+	verizon,cr1000a|\
 	zyxel,nbg7815)
 		emmc_copy_config
 		;;

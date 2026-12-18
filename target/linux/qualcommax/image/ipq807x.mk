@@ -147,6 +147,43 @@ define Device/cmcc_rm2-6
 endef
 TARGET_DEVICES += cmcc_rm2-6
 
+define Device/verizon_cr1000a
+	$(call Device/FitImage)
+	$(call Device/UbiFit)
+	DEVICE_VENDOR := Verizon
+	DEVICE_MODEL := CR1000A
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	DEVICE_DTS_CONFIG := config@verizon_cr1000a
+	SOC := ipq8072
+	DEVICE_PACKAGES := \
+		ipq-wifi-verizon_cr1000a kmod-ath11k-pci ath11k-firmware-qcn9074-hk213 \
+		kmod-ath11k-ahb ath11k-firmware-ipq8074-hk212 -ath11k-firmware-ipq8074 \
+		kmod-rtl930x-spi kmod-rtl930x-dsa kmod-rtl930x-thermal \
+		kmod-nss-wifi \
+		kmod-phy-mxl371x mxl-firmware-verizon-cr1000a \
+		kmod-leds-lp5562 kmod-leds-fan5646 i2c-tools \
+		ethtool-full ip-bridge tc-full kmod-sched-core kmod-sched kmod-sched-flower kmod-sched-act-police \
+		kmod-sched-act-pedit kmod-sched-ets kmod-sched-red kmod-sched-gred devlink qca-ppe-qos \
+		mdio-tools kmod-mdio-netlink \
+		luci luci-app-moca luci-app-nss luci-app-temp-status luci-theme-argon \
+		luci-app-statistics collectd-mod-exec collectd-mod-thermal collectd-mod-uptime collectd-mod-conntrack collectd-mod-sensors \
+		px5g-mbedtls \
+		kmod-wireguard wireguard-tools luci-proto-wireguard kmod-tun \
+		miniupnpd-nftables luci-app-upnp \
+		ksmbd-server kmod-fs-ksmbd luci-app-ksmbd \
+		kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-net-ipheth \
+		sqm-scripts luci-app-sqm kmod-sched-cake kmod-ifb \
+		ddns-scripts luci-app-ddns adblock-fast luci-app-adblock-fast usteer luci-app-usteer ustp lldpd kmod-bonding \
+		block-mount kmod-usb-storage kmod-usb-storage-uas \
+		kmod-fs-exfat exfat-fsck exfat-mkfs kmod-fs-vfat dosfstools kmod-fs-ntfs3 \
+		kmod-nls-cp437 kmod-nls-iso8859-1 kmod-nls-utf8 \
+		cryptsetup kmod-dm parted \
+		e2fsprogs kmod-fs-ext4 kmod-fs-f2fs f2fs-tools \
+		kmod-ramoops -wpad-basic-mbedtls wpad-mbedtls
+endef
+TARGET_DEVICES += verizon_cr1000a
+
 define Device/compex_wpq873
 	$(call Device/FitImage)
 	$(call Device/UbiFit)

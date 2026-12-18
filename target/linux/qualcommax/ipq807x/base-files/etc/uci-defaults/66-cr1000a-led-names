@@ -1,0 +1,64 @@
+. /lib/functions.sh
+
+# The front lamp's dies are named for their colour now ("red:status"), not
+# for the role a trigger gave them ("red:wan").  Point a kept
+# /etc/config/system at the new names, whatever the LED sections are called.
+
+[ "$(board_name)" = "verizon,cr1000a" ] || exit 0
+
+led_rename() {
+	local sysfs new
+
+	config_get sysfs "$1" sysfs
+	case "$sysfs" in
+	red:wan)		new=red:status ;;
+	green:lan)		new=green:status ;;
+	blue:wlan)		new=blue:status ;;
+	white)			new=white:status ;;
+	lp5562:channel0)	new=rgb:status ;;
+	*)			return ;;
+	esac
+	uci set "system.$1.sysfs=$new"
+}
+
+# The jack LEDs are new. A kept /etc/config/system never sees the board
+# defaults again, so add any it does not have yet.
+led_seen() {
+	local sysfs
+
+	config_get sysfs "$1" sysfs
+	[ "$sysfs" = "$2" ] && found=1
+}
+
+jack_led() {
+	local key="$1" name="$2" sysfs="$3" dev="$4" mode="$5"
+	local found=
+
+	config_foreach led_seen led "$sysfs"
+	[ -n "$found" ] && return
+
+	uci -q batch <<-EOF
+		set system.led_$key='led'
+		set system.led_$key.name='$name'
+		set system.led_$key.sysfs='$sysfs'
+		set system.led_$key.trigger='netdev'
+		set system.led_$key.dev='$dev'
+		set system.led_$key.mode='$mode'
+	EOF
+}
+
+config_load system
+config_foreach led_rename led
+
+config_load system
+jack_led lan1_white "LAN1 white" white:lan1 lan1 "link_1000 link_2500 tx rx"
+jack_led lan1_yellow "LAN1 yellow" yellow:lan1 lan1 "link_10 link_100 tx rx"
+jack_led lan2_white "LAN2 white" white:lan2 lan2 "link_1000 link_2500 tx rx"
+jack_led lan2_yellow "LAN2 yellow" yellow:lan2 lan2 "link_10 link_100 tx rx"
+jack_led lan10g_white "LAN10G white" white:lan10g lan10g "link_1000 link_2500 link_5000 link_10000 tx rx"
+jack_led lan10g_yellow "LAN10G yellow" yellow:lan10g lan10g "link_100 tx rx"
+jack_led wan_white "WAN white" white:wan wan "link_1000 link_2500 link_5000 link_10000 tx rx"
+jack_led wan_yellow "WAN yellow" yellow:wan wan "link_100 tx rx"
+uci commit system
+
+exit 0

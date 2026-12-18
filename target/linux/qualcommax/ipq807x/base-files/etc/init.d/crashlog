@@ -1,0 +1,38 @@
+#!/bin/sh /etc/rc.common
+# Keep what ramoops caught before the last restart. A panic or oops leaves a
+# dmesg record: copied to /mnt/data/crashlog/<time> (the newest 5) and logged.
+# The previous boot's console is always there: kept as crashlog/last-console.
+# Then cleared from pstore so the RAM region holds the next one.
+
+START=13
+
+DIR=/mnt/data/crashlog
+KEEP=5
+
+start() {
+	local f n stamp dest
+
+	[ -d /sys/fs/pstore ] || return 0
+	ls /sys/fs/pstore/* >/dev/null 2>&1 || return 0
+
+	grep -qs " /mnt/data " /proc/mounts || DIR=/root/crashlog
+	mkdir -p "$DIR" || return 0
+
+	n=$(ls /sys/fs/pstore | grep -vc '^console-')
+	if [ "$n" -gt 0 ]; then
+		stamp=$(date +%Y%m%d-%H%M%S)
+		dest="$DIR/$stamp"
+		mkdir -p "$dest" && cp /sys/fs/pstore/* "$dest/"
+		logger -t crashlog -p daemon.warn "the last restart left $n crash record(s): $dest"
+
+		# the newest $KEEP only
+		ls -1d "$DIR"/2*/ 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | while read -r f; do
+			rm -rf "${f:?}"
+		done
+	fi
+
+	for f in /sys/fs/pstore/console-*; do
+		[ -f "$f" ] && cp "$f" "$DIR/last-console"
+	done
+	rm -f /sys/fs/pstore/*
+}
