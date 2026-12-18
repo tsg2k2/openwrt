@@ -1,0 +1,105 @@
+rtl_otto: unknown unicast reaches the Ethernet CPU port
+
+Upstream floods unknown unicast to the front ports only and traps a
+standalone port's lookup misses to the CPU. On the CR1000A the CPU port
+is an Ethernet link to the SoC, whose bridge also holds the Wi-Fi ports,
+and a trap goes to the silicon CPU port, which that link does not use.
+A LAN host's unicast to a Wi-Fi client the switch has not learned was
+dropped until the client next sent through the host (1 of 200 packets
+arrived after its FDB entry went), and a standalone port's misses would
+never reach the host. Keep the CPU port in the unknown unicast flood and
+forward lookup misses, as before. The miss action then never changes, so
+the host flood hook, which DSA calls in atomic context, leaves the
+register alone: over SPI the write sleeps, and doing it under the lookup
+miss spinlock hung the boot.
+
+Upstream also traps a static address that shows up on another port. The
+host's entries for Wi-Fi clients are static ones on the CPU port, so a client
+that moves to a LAN port would lose its traffic: keep forwarding it, and let
+the bridge move the entry.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 3fe0ac2..c9a7726 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -119,7 +119,10 @@ static void otto_dsa_port_set_host_flood(struct dsa_switch *ds, int port, bool u
+ 	scoped_guard(spinlock_bh, &priv->uc_lm_lock)
+ 		priv->ports[port].host_uc_flood = uc;
+ 
++#ifndef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* Over SPI the register write sleeps; misses are always forwarded there */
+ 	otto_l2_port_sync_uc_lm(priv, port);
++#endif
+ }
+ 
+ static void otto_dsa_static_move_setup(struct otto_dsa_priv *priv)
+@@ -654,6 +657,7 @@ static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa
+ 
+ 	otto_iso_update_port_member(priv, port, bridge.dev, true);
+ 
++#ifndef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
+ 	/* The bridge moves a static entry unless it is sticky: let it see the frame */
+ 	otto_l2_port_action_set(priv, priv->l2->port_static_mv_act, port,
+ 				OTTO_L2_ACTION_TRAP2CPU);
+@@ -661,6 +665,14 @@ static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa
+ 	if (priv->l2->trk_static_mv_act && group >= 0)
+ 		otto_l2_port_action_set(priv, priv->l2->trk_static_mv_act, group,
+ 					OTTO_L2_ACTION_TRAP2CPU);
++#else
++	/* A trap goes to the silicon CPU port, which an Ethernet-attached host
++	 * never sees: a client that moves from Wi-Fi, where the host holds a
++	 * static entry for it, to a switch port would lose every frame. Keep
++	 * forwarding them, as set up in otto_dsa_static_move_setup().
++	 */
++	(void)group;
++#endif
+ 
+ 	otto_l2_port_sync_uc_lm(priv, port);
+ 
+diff --git a/dsa/otto_l2.c b/dsa/otto_l2.c
+index 264a621..fdba3bf 100644
+--- a/dsa/otto_l2.c
++++ b/dsa/otto_l2.c
+@@ -158,6 +158,14 @@ void otto_l2_port_sync_uc_lm(struct otto_dsa_priv *priv, int port)
+ 	if (!priv->ports[port].phy && !priv->ports[port].has_pcs)
+ 		return;
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* A trap goes to the silicon CPU port, which an Ethernet-attached
++	 * host does not use; the flood reaches it through the port's VLAN.
++	 * The action never changes, and the register sits behind SPI, which
++	 * sleeps: no lock around it, and no callers in atomic context.
++	 */
++	action = OTTO_L2_ACTION_FORWARD;
++#else
+ 	guard(spinlock_bh)(&priv->uc_lm_lock);
+ 
+ 	if (priv->ports[port].bridged)
+@@ -167,6 +175,7 @@ void otto_l2_port_sync_uc_lm(struct otto_dsa_priv *priv, int port)
+ 		action = OTTO_L2_ACTION_TRAP2CPU;
+ 	else
+ 		action = OTTO_L2_ACTION_DROP;
++#endif
+ 
+ 	priv->l2->set_uc_lm_act(priv, port, action);
+ }
+@@ -1020,9 +1029,18 @@ static void otto_l2_930x_learning_setup(struct otto_dsa_priv *priv)
+ 	/* Portmask for flooding broadcast traffic (CPU included) */
+ 	regmap_write(priv->map, RTL930X_L2_BC_FLD_PMSK, RTL930X_MC_PMASK_ALL_PORTS);
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	/* The CPU port is an Ethernet link to a host whose bridge also holds
++	 * ports outside this switch (Wi-Fi): a lookup miss may be for one of
++	 * them, so unknown unicast floods to the CPU port too.
++	 */
++	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
++		     RTL930X_MC_PMASK_ALL_PORTS);
++#else
+ 	/* Unknown unicast: front-panel ports only, no CPU soft-trap */
+ 	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
+ 		     RTL930X_MC_PMASK_FRONT_PORTS);
++#endif
+ 
+ 	/* Per-port actions handle bridged static FDB moves; keep global action forwarding. */
+ 	regmap_write_bits(priv->map, RTL930X_L2_GLB_STT_PORT_MV_ACT,

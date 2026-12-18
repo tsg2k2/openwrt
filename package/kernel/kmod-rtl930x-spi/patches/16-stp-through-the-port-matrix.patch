@@ -1,0 +1,243 @@
+rtl_otto: STP on bridged ports through the port matrix
+
+A port in the switch's blocking state drops BPDUs on ingress, and the
+switch can only pass them by trapping them to its silicon CPU port, which
+the CR1000A's Ethernet link to the host is not: on a looped pair of ports
+the blocked one stopped hearing BPDUs, aged out and reopened, and RSTP
+flapped every few seconds.
+
+Keep bridged ports in the forwarding STP state and hold a port whose
+bridge STP state is not forwarding apart from the other ports in the port
+matrix instead, both ways. It still reaches the CPU port, so BPDUs keep
+arriving, and the bridge drops its other frames. Address learning is off
+unless the state is learning or forwarding.
+
+Keep egress VLAN filtering on bridged user ports under the 802.1Q tagger:
+without it a BPDU sent in one port's own VLAN still left every bridged
+port.
+
+Set that filter on every user port when the 802.1Q tagger takes over, not
+only from the VLAN filtering callback: DSA reports only a change of VLAN
+filtering, so a port of a VLAN-unaware bridge never got there and kept the
+filter off. The switch then flooded a frame from the CPU port to every port
+the CPU port may reach, whatever its VLAN: a broadcast sent into one bridge
+left the ports of every other bridge too.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index a408242..9f303dd 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -350,6 +350,36 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++/* STP on a bridged port without the switch's own STP states. A port in the
++ * blocking state drops BPDUs on ingress too, and the switch can pass them
++ * only by trapping them to its silicon CPU port, which the CR1000A's link
++ * to the host is not. So the port stays in the forwarding state, and a
++ * state other than forwarding holds it apart from the other ports in the
++ * port matrix (it still reaches the CPU port, so BPDUs arrive, and the
++ * bridge drops its other frames), with address learning off unless the
++ * state is learning. Caller holds reg_mutex.
++ */
++void otto_dsa_stp_soft_state(struct otto_dsa_priv *priv, int port, u8 state)
++{
++	struct otto_dsa_port *p = &priv->ports[port];
++	bool bridged = !!dsa_to_port(priv->ds, port)->bridge;
++	bool blocked = bridged && state != BR_STATE_FORWARDING;
++	bool nolearn = blocked && state != BR_STATE_LEARNING;
++
++	if (blocked == p->stp_blocked && nolearn == p->stp_nolearn)
++		return;
++	p->stp_blocked = blocked;
++	p->stp_nolearn = nolearn;
++	if (!(p->cached_flags & BR_PORT_LOCKED))
++		otto_l2_port_set_salrn(priv, port,
++					!!(p->cached_flags & BR_LEARNING) && !nolearn);
++	for (int i = 0; i < priv->r->cpu_port; i++)
++		if (priv->ports[i].enable)
++			otto_iso_apply(priv, i);
++}
++#endif
++
+ static int otto_dsa_port_enable(struct dsa_switch *ds, int port, struct phy_device *phydev)
+ {
+ 	struct otto_dsa_priv *priv = ds->priv;
+@@ -375,7 +405,7 @@ static int otto_dsa_port_enable(struct dsa_switch *ds, int port, struct phy_devi
+ 	priv->iso->enable(priv, priv->r->cpu_port, port);
+ 
+ 	/* add all other ports in the same bridge to switch mask of port */
+-	priv->iso->set(priv, port, priv->ports[port].pm);
++	otto_iso_apply(priv, port);
+ 	otto_l3_isolation_changed(priv);
+ 
+ 	/* Unblock SA/DA for this port: hardware default is all-ports-blocked.
+@@ -630,6 +660,27 @@ static int otto_dsa_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++/* Under the 802.1Q tagger every user port filters on egress, VLAN-aware
++ * bridge or not (see otto_vlan_port_filtering()). Without it the switch
++ * floods a frame from the CPU port to every port the CPU port may reach,
++ * whatever its VLAN: a broadcast sent into one bridge left the ports of all
++ * the others. DSA reports only a change of VLAN filtering, which a port of
++ * a VLAN-unaware bridge never sees, so set it here when the tagger changes.
++ */
++static void otto_dsa_93xx_egr_filters(struct otto_dsa_priv *priv)
++{
++	bool on = priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q;
++
++	mutex_lock(&priv->reg_mutex);
++	for (int port = 0; port < priv->r->cpu_port; port++)
++		if (!priv->ports[port].vlan_filtering)
++			priv->vlan->set_egr_filter(priv, port,
++						     on ? EGR_ENABLE : EGR_DISABLE);
++	mutex_unlock(&priv->reg_mutex);
++}
++#endif
++
+ static int otto_dsa_93xx_change_tag_protocol(struct dsa_switch *ds,
+ 					     enum dsa_tag_protocol proto)
+ {
+@@ -676,6 +727,9 @@ static int otto_dsa_93xx_change_tag_protocol(struct dsa_switch *ds,
+ 	}
+ 
+ 	priv->tag_proto = proto;
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	otto_dsa_93xx_egr_filters(priv);
++#endif
+ 
+ 	return 0;
+ }
+@@ -913,7 +967,8 @@ static int otto_dsa_port_bridge_flags(struct dsa_switch *ds, int port,
+ 		if (flags.mask & BR_PORT_LOCKED)
+ 			otto_dsa_port_fast_age_notify(dp);
+ 	} else {
+-		otto_l2_port_set_salrn(priv, port, !!(cached_flags & BR_LEARNING));
++		otto_l2_port_set_salrn(priv, port, !!(cached_flags & BR_LEARNING) &&
++					!priv->ports[port].stp_nolearn);
+ 	}
+ 
+ 	if ((flags.mask & BR_FLOOD) && priv->l2->enable_flood)
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index 28aa5a0..e4a1aec 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -96,6 +96,8 @@ struct otto_dsa_port {
+ 	bool host_uc_flood;	/* protected by uc_lm_lock */
+ 	/* Compared only: DSA frees its bridge before the driver hears of the leave */
+ 	const struct net_device *bridge_dev;
++	bool stp_blocked:1;	/* bridged, STP state not forwarding */
++	bool stp_nolearn:1;	/* bridged, STP state neither learning nor forwarding */
+ 	unsigned long rate_police_egress;
+ 	unsigned long rate_police_ingress;
+ 	unsigned long storm_bcast;
+@@ -516,5 +518,6 @@ void rtl9300_dump_debug(struct otto_dsa_priv *priv);
+ 
+ /* TODO actually from arch/mips/rtl838x/prom.c */
+ extern struct rtl83xx_soc_info soc_info;
++void otto_dsa_stp_soft_state(struct otto_dsa_priv *priv, int port, u8 state);
+ 
+ #endif /* _OTTO_DSA_H */
+diff --git a/dsa/otto_iso.c b/dsa/otto_iso.c
+index a1fb23a..f8f986f 100644
+--- a/dsa/otto_iso.c
++++ b/dsa/otto_iso.c
+@@ -14,6 +14,26 @@
+ #define RTL838X_PORT_ISO_CTRL(port)		(0x4100 + ((port) << 2))
+ #define RTL839X_PORT_ISO_CTRL(port)		(0x1400 + ((port) << 3))
+ 
++/* The port matrix of a port: the ports of its bridge, without those an STP
++ * state other than forwarding holds apart, or only the CPU port while the
++ * port itself is held apart (otto_dsa_stp_soft_state()).
++ */
++void otto_iso_apply(struct otto_dsa_priv *priv, int port)
++{
++	u64 pm = priv->ports[port].pm;
++
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (priv->ports[port].stp_blocked) {
++		pm &= BIT_ULL(priv->r->cpu_port);
++	} else {
++		for (int i = 0; i < priv->r->cpu_port; i++)
++			if (priv->ports[i].stp_blocked)
++				pm &= ~BIT_ULL(i);
++	}
++#endif
++	priv->iso->set(priv, port, pm);
++}
++
+ void otto_iso_update_port_member(struct otto_dsa_priv *priv, int port,
+ 				 const struct net_device *bridge_dev, bool join)
+ 				 __must_hold(&priv->reg_mutex)
+@@ -47,13 +67,13 @@ void otto_iso_update_port_member(struct otto_dsa_priv *priv, int port,
+ 		}
+ 
+ 		if (other_p->enable)
+-			priv->iso->set(priv, other_port, other_p->pm);
++			otto_iso_apply(priv, other_port);
+ 	}
+ 
+ 	p->pm = port_mask;
+ 
+ 	if (p->enable)
+-		priv->iso->set(priv, port, port_mask);
++		otto_iso_apply(priv, port);
+ 
+ 	otto_l3_isolation_changed(priv);
+ }
+diff --git a/dsa/otto_iso.h b/dsa/otto_iso.h
+index cde281a..aa3a847 100644
+--- a/dsa/otto_iso.h
++++ b/dsa/otto_iso.h
+@@ -23,6 +23,7 @@ extern const struct otto_iso_cfg otto_iso_931x_cfg;
+ u64 otto_iso_83xx_ingress_blocked(struct otto_dsa_priv *priv, int port);
+ 
+ /* Caller must hold priv->reg_mutex. */
++void otto_iso_apply(struct otto_dsa_priv *priv, int port);
+ void otto_iso_update_port_member(struct otto_dsa_priv *priv, int port,
+ 				 const struct net_device *bridge_dev, bool join);
+ 
+diff --git a/dsa/otto_stp.c b/dsa/otto_stp.c
+index 922f468..a57cd3b 100644
+--- a/dsa/otto_stp.c
++++ b/dsa/otto_stp.c
+@@ -452,6 +452,14 @@ void otto_stp_port_state_set(struct dsa_switch *ds, int port, u8 state)
+ 	struct dsa_port *dp = dsa_to_port(ds, port);
+ 
+ 	mutex_lock(&priv->reg_mutex);
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++	if (priv->family_id == RTL9300_FAMILY_ID && port < priv->r->cpu_port) {
++		/* the state lives in the port matrix: see otto_dsa_stp_soft_state() */
++		otto_dsa_stp_soft_state(priv, port, state);
++		if (dp->bridge)
++			state = BR_STATE_FORWARDING;
++	}
++#endif
+ 	otto_stp_port_slot_state_set(priv, port, state, 0);
+ 
+ 	/* for unbridged ports, also force the same state to the MSTIs */
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index 241d884..b22936a 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -1264,6 +1264,16 @@ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
+ 		if (port != priv->r->cpu_port)
+ 			otto_vlan_set_igr_filter(priv, port, IGR_FORWARD);
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++		/* Every frame is in a tag_8021q VLAN here, a user tag riding as
++		 * payload: egress filtering confines the port's own VLAN, in
++		 * which the tagger sends a link-local frame for that port alone.
++		 */
++		if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q &&
++		    port != priv->r->cpu_port)
++			priv->vlan->set_egr_filter(priv, port, EGR_ENABLE);
++		else
++#endif
+ 		priv->vlan->set_egr_filter(priv, port, EGR_DISABLE);
+ 	}
+ 

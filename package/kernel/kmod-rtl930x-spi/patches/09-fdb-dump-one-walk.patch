@@ -1,0 +1,210 @@
+rtl83xx: one L2 table walk serves the FDB dump of every port
+
+A bridge FDB dump asks each port in turn, and asks a port again when the
+netlink message fills up. Each request walked all 16384 L2 rows and the
+CAM. Over SPI a walk takes about 6 s, and the caller holds RTNL the whole
+time: with three bridged ports, `bridge fdb show` took 18-24 s and an
+unrelated `ip link` waited 17 s behind it.
+
+The first request now walks the table once into a snapshot of the valid
+unicast entries, and the requests that follow within a second are served
+from it. An FDB or next-hop change made through the driver drops the
+snapshot; entries the hardware learns or ages in that second show up in
+the next dump. The callback's return value is passed back, so a full
+message is continued by the core instead of being cut short.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index 22c1e9d..8763e35 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -1489,6 +1489,7 @@ static void otto_dsa_sw_remove(struct platform_device *pdev)
+ 		free_irq(priv->link_state_irq, priv->ds);
+ 	dsa_unregister_switch(priv->ds);
+ 
++	otto_fdb_snap_drop(priv);
+ 	otto_tc_cleanup(priv);
+ 
+ 	/* dsa_switch_shutdown() leaves stale dsa_port entries in dst->ports,
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index 49cb39e..61c2c60 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -382,6 +382,7 @@ struct otto_dsa_priv {
+ 	u64 host_uc_missing_ports;	/* protected by uc_lm_lock, from the list below */
+ 	struct hlist_head host_uc_missing;	/* protected by reg_mutex */
+ 	struct mutex reg_mutex;		/* Mutex for individual register manipulations */
++	struct otto_fdb_snap *fdb_snap;	/* last L2 table walk, under reg_mutex */
+ 	struct mutex pie_mutex;		/* Mutex for Packet Inspection Engine */
+ 	u32 pie_failed_blocks;		/* RTL930x blocks disabled after failed rollback */
+ 	int link_state_irq;
+diff --git a/dsa/otto_fdb.c b/dsa/otto_fdb.c
+index dcd06d8..b9d52ad 100644
+--- a/dsa/otto_fdb.c
++++ b/dsa/otto_fdb.c
+@@ -276,6 +276,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
+ 	 * claim the entry we settled on in between.
+ 	 */
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	/* A host cannot move off a port in no bridge and no LAG */
+ 	alone = otto_fdb_port_alone(priv, port);
+@@ -391,6 +392,7 @@ bool otto_fdb_nexthop_learnt(struct otto_dsa_priv *priv, struct otto_l3_nexthop
+ void otto_fdb_nexthop_del(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh)
+ {
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	otto_fdb_nexthop_release(priv, nh);
+ }
+@@ -549,6 +551,7 @@ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ 	u16 hw_vid;
+ 
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	lag_group = otto_lag_find_group_from_port(priv, port);
+ 	use_trunk = lag_group >= 0 && priv->lag->prepare_fdb;
+@@ -629,6 +632,7 @@ int otto_fdb_port_del(struct dsa_switch *ds, int port,
+ 	pr_debug("In %s, mac %llx, vid: %d\n", __func__, mac, vid);
+ 
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 
+ 	if (otto_fdb_is_standalone_host(priv, port, vid, &db))
+ 		otto_fdb_missing_del(priv, mac, BIT_ULL(db.dp->index));
+@@ -771,6 +775,7 @@ static void otto_fdb_vlan_macs_work(struct work_struct *work)
+ 
+ 	rtnl_lock();
+ 	mutex_lock(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 	dsa_switch_for_each_user_port(dp, priv->ds) {
+ 		br = dsa_port_bridge_dev_get(dp);
+ 		if (!br || !br_vlan_enabled(br) ||
+@@ -853,16 +858,42 @@ void otto_fdb_vlan_macs_stop(struct otto_dsa_priv *priv)
+ 	unregister_netdevice_notifier(&priv->vlan_mac_nb);
+ 	disable_delayed_work_sync(&priv->vlan_mac_work);
+ 	guard(mutex)(&priv->reg_mutex);
++	otto_fdb_snap_drop(priv);
+ 	otto_fdb_vlan_macs_prune(priv);
+ }
+ 
+-int otto_fdb_port_dump(struct dsa_switch *ds, int port,
+-		       dsa_fdb_dump_cb_t *cb, void *data)
++/* A dump of the bridge FDB asks every port in turn, and resumes the same port
++ * when the netlink message fills up; each request used to walk all 16K L2 rows.
++ * Over SPI one walk takes about 6 s and the caller holds RTNL throughout, so
++ * one walk now serves the dumps that follow it for OTTO_FDB_SNAP_MS. A change
++ * made through the driver drops the snapshot.
++ */
++#define OTTO_FDB_SNAP_MS	1000
++
++struct otto_fdb_snap_entry {
++	u8 mac[ETH_ALEN];
++	u16 rvid;
++	bool is_static;
++	int port;
++};
++
++struct otto_fdb_snap {
++	unsigned long taken;	/* jiffies at the end of the walk */
++	int n;
++	struct otto_fdb_snap_entry e[];
++};
++
++/* Caller holds reg_mutex */
++void otto_fdb_snap_drop(struct otto_dsa_priv *priv)
+ {
+-	struct otto_dsa_priv *priv = ds->priv;
+-	int err;
++	kfree(priv->fdb_snap);
++	priv->fdb_snap = NULL;
++}
+ 
+-	guard(mutex)(&priv->reg_mutex);
++static int otto_fdb_snap_take(struct otto_dsa_priv *priv)
++{
++	struct otto_fdb_snap *snap = NULL, *t;
++	int cap = 0, n = 0;
+ 
+ 	for (int i = 0; i < priv->l2_rows; i++) {
+ 		struct otto_l2_entry e = {};
+@@ -875,11 +906,62 @@ int otto_fdb_port_dump(struct dsa_switch *ds, int port,
+ 		if (!e.valid || e.type != L2_UNICAST || e.is_trunk)
+ 			continue;
+ 
+-		if (e.port != port && e.port != priv->r->port_ignore)
++		if (n == cap) {
++			cap = cap ? 2 * cap : 64;
++			t = krealloc(snap, struct_size(snap, e, cap), GFP_KERNEL);
++			if (!t) {
++				kfree(snap);
++				return -ENOMEM;
++			}
++			snap = t;
++		}
++		memcpy(snap->e[n].mac, e.mac, ETH_ALEN);
++		snap->e[n].rvid = e.rvid;
++		snap->e[n].is_static = e.is_static;
++		snap->e[n].port = e.port;
++		n++;
++	}
++
++	if (!snap) {
++		snap = kzalloc(sizeof(*snap), GFP_KERNEL);
++		if (!snap)
++			return -ENOMEM;
++	}
++	snap->n = n;
++	snap->taken = jiffies;
++
++	otto_fdb_snap_drop(priv);
++	priv->fdb_snap = snap;
++
++	return 0;
++}
++
++int otto_fdb_port_dump(struct dsa_switch *ds, int port,
++		       dsa_fdb_dump_cb_t *cb, void *data)
++{
++	struct otto_dsa_priv *priv = ds->priv;
++	struct otto_fdb_snap *snap;
++	int err;
++
++	guard(mutex)(&priv->reg_mutex);
++
++	snap = priv->fdb_snap;
++	if (!snap || time_after(jiffies, snap->taken + msecs_to_jiffies(OTTO_FDB_SNAP_MS))) {
++		err = otto_fdb_snap_take(priv);
++		if (err)
++			return err;
++		snap = priv->fdb_snap;
++	}
++
++	for (int i = 0; i < snap->n; i++) {
++		struct otto_fdb_snap_entry *e = &snap->e[i];
++
++		if (e->port != port && e->port != priv->r->port_ignore)
+ 			continue;
+ 
+-		err = cb(e.mac, e.rvid < OTTO_VLAN_RSV_START ? e.rvid : 0,
+-			 e.is_static, data);
++		/* -EMSGSIZE: the message is full, the core asks again */
++		err = cb(e->mac, e->rvid < OTTO_VLAN_RSV_START ? e->rvid : 0,
++			 e->is_static, data);
+ 		if (err)
+ 			return err;
+ 	}
+diff --git a/dsa/otto_fdb.h b/dsa/otto_fdb.h
+index 41fa237..b1c0960 100644
+--- a/dsa/otto_fdb.h
++++ b/dsa/otto_fdb.h
+@@ -13,6 +13,7 @@ int otto_fdb_port_add(struct dsa_switch *ds, int port,
+ int otto_fdb_port_del(struct dsa_switch *ds, int port,
+ 		      const unsigned char *addr, u16 vid,
+ 		      const struct dsa_db db);
++void otto_fdb_snap_drop(struct otto_dsa_priv *priv);
+ int otto_fdb_port_dump(struct dsa_switch *ds, int port,
+ 		       dsa_fdb_dump_cb_t *cb, void *data);
+ int otto_fdb_port_mdb_add(struct dsa_switch *ds, int port,
