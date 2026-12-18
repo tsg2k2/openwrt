@@ -126,7 +126,10 @@ load_led() {
 
 		"netdev")
 			[ -n "$dev" ] && {
-				echo $dev > "/sys/class/leds/${sysfs}/device_name"
+				# quoted: a device_name may be a glob pattern
+				# ("phy*-ap*"), which unquoted would be eaten by
+				# pathname expansion
+				echo "$dev" > /sys/class/leds/${sysfs}/device_name
 				# Attaching a device to a hardware controlled LED reads back
 				# the mode programmed into the PHY. Clear it first, the
 				# kernel refuses link_* while link is set and vice versa.
