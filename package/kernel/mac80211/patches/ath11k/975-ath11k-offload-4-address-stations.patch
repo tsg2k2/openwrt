@@ -1,0 +1,269 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: offload 4-address stations
+
+A host behind a 4-address (WDS) station is in no address table, so the
+offload engine's frames for it, sent with the AP vdev's TX context
+(search by destination), reached nobody, and the station's downlink was
+left on the host. Give each such station a TX context of its own in the
+provider's vdev table: the AP vdev's, with the index search to the
+station's address-search entry that the host path uses for it. It is
+keyed ATH11K_NSS_WDS_KEY + n (no WMI vdev id), typed
+ATH11K_NSS_VDEV_TYPE_WDS and named by the station's AP_VLAN netdev,
+which is where the bridge learns the hosts behind it; the provider maps
+those hosts to the context.
+
+Only the frames mac80211 hands down name the AP_VLAN (skb->dev), so the
+station's first one publishes the context, from a work item (the
+provider sleeps). The station leaving withdraws it before its peer is
+deleted; a provider registering gets every context again; a device
+going away drops its own.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -578,6 +578,8 @@ struct ath11k_sta {
+ 	/* the peer's address-search entry, for frames sent to it by index */
+ 	u16 ast_hash;
+ 	u16 ast_idx;
++	/* the AP_VLAN netdev this 4-address station's frames last came down on */
++	int wds_ifindex;
+ 
+ 	/* Protected with ar->data_lock */
+ 	enum ath11k_wmi_peer_ps_state peer_ps_state;
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -198,6 +198,9 @@ tcl_ring_sel:
+ 		ti.search_type = HAL_TX_ADDR_SEARCH_INDEX;
+ 		ti.bss_ast_hash = arsta->ast_hash;
+ 		ti.bss_ast_idx = arsta->ast_idx;
++		/* the offload sends the same way, once it knows the station's AP_VLAN */
++		if (unlikely(skb->dev && skb->dev->ifindex != arsta->wds_ifindex))
++			ath11k_nss_wds_seen(ar, arvif, arsta, skb->dev);
+ 	}
+ 	ti.dscp_tid_tbl_idx = 0;
+ 
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -10067,6 +10067,7 @@ static int ath11k_mac_station_remove(str
+ 		}
+ 	}
+ 
++	ath11k_nss_wds_gone(ar, sta->addr);
+ 	/*
+ 	 * A station vdev's TX context searches by its AP peer's AST index: withdrawn before that
+ 	 * peer goes (mac80211 flushes the station before the disassoc reaches
+--- a/drivers/net/wireless/ath/ath11k/nss_offload.h
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.h
+@@ -54,6 +54,11 @@ void ath11k_dp_nss_publish_vdev(struct a
+ void ath11k_dp_nss_unpublish_vdev(struct ath11k *ar, struct ath11k_vif *arvif);
+ void ath11k_dp_nss_publish_peers(struct ath11k_base *ab);
+ 
++/* 4-address stations' own TX contexts (dp_tx: the station's AP_VLAN seen; mac: it left) */
++void ath11k_nss_wds_seen(struct ath11k *ar, struct ath11k_vif *arvif, struct ath11k_sta *arsta,
++			 struct net_device *vlan);
++void ath11k_nss_wds_gone(struct ath11k *ar, const u8 *addr);
++
+ /* TX: the reserved TCL rings and the engine's own completions */
+ /*
+  * Ownership mark inside DP_TX_DESC_ID_MSDU_ID for descriptors the engine injected: bit 16 of
+@@ -147,6 +152,9 @@ static inline void ath11k_dp_nss_relay_f
+ static inline void ath11k_dp_nss_publish_vdev(struct ath11k *ar, struct ath11k_vif *arvif) { }
+ static inline void ath11k_dp_nss_unpublish_vdev(struct ath11k *ar, struct ath11k_vif *arvif) { }
+ static inline void ath11k_dp_nss_publish_peers(struct ath11k_base *ab) { }
++static inline void ath11k_nss_wds_seen(struct ath11k *ar, struct ath11k_vif *arvif,
++				       struct ath11k_sta *arsta, struct net_device *vlan) { }
++static inline void ath11k_nss_wds_gone(struct ath11k *ar, const u8 *addr) { }
+ static inline u8 ath11k_nss_tx_host_rings(struct ath11k_base *ab, u8 rings) { return rings; }
+ static inline bool ath11k_nss_tx_compl_foreign(struct ath11k_base *ab,
+ 					       u32 msdu_id) { return false; }
+--- a/drivers/net/wireless/ath/ath11k/nss_offload.c
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.c
+@@ -179,6 +179,7 @@ static void ath11k_nss_device_down(int s
+ 
+ static void ath11k_nss_dlr_forget(struct ath11k_base *ab);	/* the downlink relay, below */
+ static void ath11k_nss_fo_teardown(int slot);	/* the exception fan-out, below */
++static void ath11k_nss_wds_forget(struct ath11k_base *ab);	/* 4-address stations, below */
+ 
+ /* The device is going away (teardown, module unload): free its slot. */
+ void ath11k_dp_nss_relay_free(struct ath11k_base *ab)
+@@ -194,6 +195,7 @@ void ath11k_dp_nss_relay_free(struct ath
+ 	ath11k_nss_dlr_forget(ab);		/* no downlink relay write reaches it either */
+ 	WRITE_ONCE(ath11k_nss_slot_ab[idx], NULL);	/* the provider and the NAPIs skip it */
+ 	WRITE_ONCE(ab->nss_slot1, 0);		/* and slot_of's hint goes with it */
++	ath11k_nss_wds_forget(ab);
+ 	ath11k_nss_spares_seeded[idx] = false;	/* its spares go with the ring's idr */
+ 	/* the provider drops what it published for the slot (it is reusable via slot_get) */
+ 	ath11k_nss_device_down(idx);
+@@ -407,6 +409,163 @@ void ath11k_dp_nss_publish_peers(struct
+ }
+ 
+ /*
++ * 4-address (WDS) stations' own TX contexts. A host behind a 4-address station is in no address
++ * table, so a frame the engine sent it with the AP vdev's context (search by
++ * destination) reached nobody; the host path sends it by the station's own address-search entry
++ * instead (dp_tx.c). Each such station gets a TX context of its own in the provider's vdev table:
++ * the AP vdev's, with that index search, keyed ATH11K_NSS_WDS_KEY + n and named by the station's
++ * AP_VLAN netdev, the bridge port the hosts behind it are learned on (the provider maps them to
++ * the context). Only the frames mac80211 hands down name the AP_VLAN (skb->dev), so the
++ * station's first one publishes it; the station leaving withdraws it, before its peer goes.
++ * The provider calls sleep and the TX path cannot: a work item makes them.
++ */
++#define ATH11K_NSS_WDS_MAX	8
++
++struct ath11k_nss_wds {
++	struct ath11k_base *ab;		/* NULL: free */
++	u8 addr[ETH_ALEN];
++	bool want;			/* published, or to be withdrawn */
++	bool up;			/* the provider has it */
++	bool dirty;			/* for the work */
++	struct ath11k_nss_vdev v;
++};
++
++static struct ath11k_nss_wds ath11k_nss_wds[ATH11K_NSS_WDS_MAX];
++static DEFINE_SPINLOCK(ath11k_nss_wds_lock);
++
++static void ath11k_nss_wds_work(struct work_struct *work)
++{
++	const struct ath11k_nss_ops *ops;
++	struct ath11k_nss_wds w;
++	int i, slot;
++
++	mutex_lock(&ath11k_nss_ops_lock);
++	ops = rcu_dereference_protected(ath11k_nss_ops, lockdep_is_held(&ath11k_nss_ops_lock));
++	for (i = 0; i < ATH11K_NSS_WDS_MAX; i++) {
++		spin_lock_bh(&ath11k_nss_wds_lock);
++		if (!ath11k_nss_wds[i].ab || !ath11k_nss_wds[i].dirty) {
++			spin_unlock_bh(&ath11k_nss_wds_lock);
++			continue;
++		}
++		w = ath11k_nss_wds[i];
++		ath11k_nss_wds[i].dirty = false;
++		if (w.want)
++			ath11k_nss_wds[i].up = !!ops;
++		else
++			memset(&ath11k_nss_wds[i], 0, sizeof(ath11k_nss_wds[i]));
++		spin_unlock_bh(&ath11k_nss_wds_lock);
++
++		slot = ath11k_nss_slot_of(w.ab);
++		if (!ops || slot < 0)
++			continue;
++		w.v.vdev_id = ATH11K_NSS_WDS_KEY + i;
++		if (w.want)
++			ops->vdev_up(ath11k_nss_priv, slot, &w.v);
++		else if (w.up)
++			ops->vdev_down(ath11k_nss_priv, slot, w.v.vdev_id);
++	}
++	mutex_unlock(&ath11k_nss_ops_lock);
++}
++
++static DECLARE_WORK(ath11k_nss_wds_wk, ath11k_nss_wds_work);
++
++/* dp_tx: a frame for 4-address station @arsta of AP vdev @arvif came down on netdev @vlan */
++void ath11k_nss_wds_seen(struct ath11k *ar, struct ath11k_vif *arvif, struct ath11k_sta *arsta,
++			 struct net_device *vlan)
++{
++	struct ieee80211_sta *sta = container_of((void *)arsta, struct ieee80211_sta, drv_priv);
++	struct ath11k_nss_wds *w = NULL;
++	int i;
++
++	WRITE_ONCE(arsta->wds_ifindex, vlan->ifindex);
++	/* the AP's own netdev names every station: only the station's AP_VLAN names it */
++	if (!vlan->ieee80211_ptr || vlan->ieee80211_ptr->iftype != NL80211_IFTYPE_AP_VLAN ||
++	    ath11k_nss_slot_of(ar->ab) < 0)
++		return;
++
++	spin_lock_bh(&ath11k_nss_wds_lock);
++	for (i = 0; i < ATH11K_NSS_WDS_MAX; i++) {
++		struct ath11k_nss_wds *e = &ath11k_nss_wds[i];
++
++		if (e->ab == ar->ab && ether_addr_equal(e->addr, sta->addr)) {
++			w = e;
++			break;
++		}
++		if (!e->ab && !w)
++			w = e;
++	}
++	if (w) {
++		w->ab = ar->ab;
++		ether_addr_copy(w->addr, sta->addr);
++		ath11k_nss_vdev_info(ar, arvif, &w->v);
++		w->v.search_type = HAL_TX_ADDR_SEARCH_INDEX;
++		w->v.addr_search_flags = HAL_TX_ADDRX_EN;
++		w->v.ast_hash = arsta->ast_hash;
++		w->v.ast_idx = arsta->ast_idx;
++		w->v.vdev_type = ATH11K_NSS_VDEV_TYPE_WDS;
++		w->v.ifindex = vlan->ifindex;
++		w->want = true;
++		w->dirty = true;
++	}
++	spin_unlock_bh(&ath11k_nss_wds_lock);
++	if (w)
++		schedule_work(&ath11k_nss_wds_wk);
++	else
++		ath11k_warn(ar->ab, "nss: no room for 4-address station %pM: its downlink is not offloaded\n",
++			    sta->addr);
++}
++
++/* the station is being removed (process context, before its peer is deleted) */
++void ath11k_nss_wds_gone(struct ath11k *ar, const u8 *addr)
++{
++	bool found = false;
++	int i;
++
++	spin_lock_bh(&ath11k_nss_wds_lock);
++	for (i = 0; i < ATH11K_NSS_WDS_MAX; i++) {
++		struct ath11k_nss_wds *e = &ath11k_nss_wds[i];
++
++		if (e->ab == ar->ab && ether_addr_equal(e->addr, addr)) {
++			e->want = false;
++			e->dirty = true;
++			found = true;
++		}
++	}
++	spin_unlock_bh(&ath11k_nss_wds_lock);
++	if (!found)
++		return;
++	/* withdrawn before the peer goes: the engine must not send by its index any more */
++	schedule_work(&ath11k_nss_wds_wk);
++	flush_work(&ath11k_nss_wds_wk);
++}
++
++/* every station's context to the provider again (a new registration) */
++static void ath11k_nss_wds_replay(void)
++{
++	int i;
++
++	spin_lock_bh(&ath11k_nss_wds_lock);
++	for (i = 0; i < ATH11K_NSS_WDS_MAX; i++)
++		if (ath11k_nss_wds[i].ab)
++			ath11k_nss_wds[i].dirty = true;
++	spin_unlock_bh(&ath11k_nss_wds_lock);
++	schedule_work(&ath11k_nss_wds_wk);
++}
++
++/* the device's slot is going: the provider drops what it published there itself */
++static void ath11k_nss_wds_forget(struct ath11k_base *ab)
++{
++	int i;
++
++	spin_lock_bh(&ath11k_nss_wds_lock);
++	for (i = 0; i < ATH11K_NSS_WDS_MAX; i++)
++		if (ath11k_nss_wds[i].ab == ab)
++			memset(&ath11k_nss_wds[i], 0, sizeof(ath11k_nss_wds[i]));
++	spin_unlock_bh(&ath11k_nss_wds_lock);
++	flush_work(&ath11k_nss_wds_wk);	/* nothing of ours runs past the device */
++}
++
++/*
+  * Registration replays every device's current vdevs and peers. The replay runs without the
+  * ops mutex: publish_vdev takes it under a radio's conf_mutex, so holding it across the
+  * conf_mutex here would invert that order. A vdev or peer change racing the replay reaches the
+@@ -459,6 +618,7 @@ int ath11k_nss_register(const struct ath
+ 		ath11k_dp_nss_publish_peers(ab);
+ 		spin_unlock_bh(&ab->base_lock);
+ 	}
++	ath11k_nss_wds_replay();
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(ath11k_nss_register);

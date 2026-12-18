@@ -1,0 +1,244 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: offload: the PCIe lane relay, polled while it moves, and its stats
+
+The engine cannot write a PCIe radio's registers, so the host relays the
+QCN9074 lane's TCL head and WBM tail. On the engine's doorbell alone (rung
+once at the end of a pass) with a ~1 ms backstop, the radio finished what
+it had been told long before the next relay: 34-48 descriptors of lag, the
+radio empty with published work in 30-50 % of samples, the 6 GHz air
+22-30 % idle under a full queue. Relaying from the radio's completion
+interrupt gained nothing: it fires before the engine republishes.
+
+The relay now polls at nss_relay_busy_us (100) while a PCIe lane's
+pointers move and for 5 ms after the last move, then goes back to the
+doorbell and the backstop (idle: 167 wakes/s, 1 tick in 10 s). The SoC
+lanes' WBM tails keep their ~5 ms cadence by time. Silicon (6 GHz
+forwarded UDP flood, engine fast tick on): on-air 2.80 -> 2.94 Gbit/s.
+
+For measuring it: the relay stats carry the live head/tail of both sides
+and the longest doorbell gap and backlog per kick (read-clear);
+nss_relay_poll_us forces a fixed cadence; nss_wbm_tmr_us and
+nss_wbm_batch reprogram the completion rings' pointer-update thresholds
+live.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/nss_offload.c b/drivers/net/wireless/ath/ath11k/nss_offload.c
+index 61781d1..f905f85 100644
+--- a/drivers/net/wireless/ath/ath11k/nss_offload.c
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.c
+@@ -631,12 +631,11 @@ void ath11k_nss_tx_compl_skip(struct ath11k_base *ab)
+  *    ring of the tail).
+  * A value off the ring or off an entry is skipped and counted, never written. A PCIe lane is
+  * polled every ~1 ms (a 512-entry TCL ring rung every 5 ms caps it near 100 kpps), a SoC lane
+- * every ATH11K_NSS_DLR_SOC_DIV-th poll (its WCSS register port slips beacon timing under
++ * every ~5 ms, ATH11K_NSS_DLR_SOC_NS (its WCSS register port slips beacon timing under
+  * writes). A device leaving (ath11k_nss_dlr_forget, from its teardown) is dropped under the
+  * lock, so no poll writes its registers after that returns.
+  */
+ #define ATH11K_NSS_DLR_LANES		4
+-#define ATH11K_NSS_DLR_SOC_DIV		5u
+ #define ATH11K_NSS_DLR_TCL_FORCE	8u
+ 
+ struct ath11k_nss_dlr_lane {
+@@ -645,8 +644,30 @@ struct ath11k_nss_dlr_lane {
+ 	void __iomem *wbm_word, *tcl_word;	/* where the firmware publishes the tails */
+ 	bool pci;
+ 	u32 last_tp, last_hp;
++	u64 last_kick_ns;		/* the previous doorbell kick (kick_gap_max_us) */
+ 	struct ath11k_nss_dl_relay_stats st;
+ };
++/* a PCIe lane polled at this cadence (us) whatever the doorbell does; 0 = the doorbell + 5 ms poll */
++static unsigned int ath11k_nss_relay_poll_us;
++module_param_named(nss_relay_poll_us, ath11k_nss_relay_poll_us, uint, 0644);
++MODULE_PARM_DESC(nss_relay_poll_us, "poll the engine's PCIe lane pointers every N us (0 = doorbell-driven)");
++
++/*
++ * While a PCIe lane's pointers move, poll at this cadence (us), and keep it for
++ * ATH11K_NSS_DLR_BUSY_HOLD_NS after the last move; then back to the doorbell and the ~1 ms
++ * backstop. The doorbell rings at the end of an engine pass and the radio finishes what it was told
++ * long before: on the 6 GHz QCN9074 the radio sat empty with published work in half the samples and
++ * its air 22-24 % idle under a full queue; polling at 100 us cut that to 10-16 % (on-air 2.63 ->
++ * 2.95 Gbit/s, 2026-10-15). Relaying from the radio's own interrupt (once per PPDU) gained nothing:
++ * the work the engine publishes between two completions has to reach the radio before the next one.
++ * Idle, nothing moves and the thread sleeps as before. 0 = off.
++ */
++static unsigned int ath11k_nss_relay_busy_us = 100;
++module_param_named(nss_relay_busy_us, ath11k_nss_relay_busy_us, uint, 0644);
++MODULE_PARM_DESC(nss_relay_busy_us, "poll a moving PCIe lane every N us (0 = doorbell + ~1 ms only)");
++#define ATH11K_NSS_DLR_BUSY_HOLD_NS	(5 * NSEC_PER_MSEC)
++/* a SoC lane's WBM tail every ~5 ms whatever the cadence: its WCSS register port slips beacons */
++#define ATH11K_NSS_DLR_SOC_NS		(4 * NSEC_PER_MSEC)
+ 
+ static struct ath11k_nss_dlr_lane ath11k_nss_dlr[ATH11K_NSS_DLR_LANES];
+ static struct task_struct *ath11k_nss_dlr_task;
+@@ -726,6 +747,25 @@ void ath11k_nss_dl_relay_kick(void)
+ 		if (!l->ab || !l->pci)
+ 			continue;
+ 		l->st.irq_kicks++;
++		{	/* how late is this kick, and how much head is pending at it */
++			u64 now = ktime_get_ns();
++			u32 v = readl(l->tcl_word), pend;
++
++			if (l->last_kick_ns) {
++				u32 gap = (u32)((now - l->last_kick_ns) / 1000u);
++
++				if (gap > l->st.kick_gap_max_us)
++					l->st.kick_gap_max_us = gap;
++			}
++			l->last_kick_ns = now;
++			if (v != 0xffffffffu && l->tcl && v < l->tcl->ring_size && l->tcl->entry_size) {
++				pend = ((v + l->tcl->ring_size - l->last_hp) % l->tcl->ring_size) / l->tcl->entry_size;
++				if (pend > l->st.kick_pend_max)
++					l->st.kick_pend_max = pend;
++				if (pend > 64)
++					l->st.kick_pend_big++;
++			}
++		}
+ 		ath11k_nss_dlr_lane(l, false);
+ 	}
+ 	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
+@@ -741,29 +781,47 @@ EXPORT_SYMBOL_GPL(ath11k_nss_dl_relay_irq);
+ static int ath11k_nss_dlr_fn(void *unused)
+ {
+ 	unsigned int tick = 0;
++	u64 busy_until = 0, last_soc = 0;
+ 
+ 	while (!kthread_should_stop()) {
+-		bool fast = false, soc_due, irq = READ_ONCE(ath11k_nss_dlr_irq);
++		bool fast = false, soc_due, moved = false, irq = READ_ONCE(ath11k_nss_dlr_irq);
++		unsigned int busy_us = READ_ONCE(ath11k_nss_relay_busy_us);
+ 		unsigned long flags;
++		u64 now = ktime_get_ns();
+ 		int li;
+ 
+ 		tick++;
+ 		spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
+ 		for (li = 0; li < ATH11K_NSS_DLR_LANES; li++)
+ 			fast |= ath11k_nss_dlr[li].ab && ath11k_nss_dlr[li].pci && !irq;
+-		soc_due = !fast || !(tick % ATH11K_NSS_DLR_SOC_DIV);
++		soc_due = now - last_soc >= ATH11K_NSS_DLR_SOC_NS;
++		if (soc_due)
++			last_soc = now;
+ 		for (li = 0; li < ATH11K_NSS_DLR_LANES; li++) {
+ 			struct ath11k_nss_dlr_lane *l = &ath11k_nss_dlr[li];
++			u32 tp = l->last_tp, hp = l->last_hp;
+ 
+ 			if (!l->ab || (!l->pci && !soc_due))
+ 				continue;
+-			ath11k_nss_dlr_lane(l, !(tick % ATH11K_NSS_DLR_TCL_FORCE));
++			/* a forced fast cadence relays every PCIe lane every tick, head included */
++			ath11k_nss_dlr_lane(l, !(tick % ATH11K_NSS_DLR_TCL_FORCE) ||
++					       (l->pci && READ_ONCE(ath11k_nss_relay_poll_us)));
++			if (l->pci && (l->last_tp != tp || l->last_hp != hp))
++				moved = true;
+ 		}
+ 		spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
+-		/* a PCIe lane polls at ~1 ms unless the engine's doorbell relays it (then this is
+-		 * the backstop at the SoC cadence); the SoC lanes' WBM tails at ~5 ms
++		if (moved && busy_us)
++			busy_until = now + ATH11K_NSS_DLR_BUSY_HOLD_NS;
++		/* a PCIe lane polls at nss_relay_busy_us while it moves and ~5 ms after, else at ~1 ms
++		 * unless the engine's doorbell relays it (then this is the backstop at the SoC
++		 * cadence); the SoC lanes' WBM tails at ~5 ms
+ 		 */
+-		if (fast)
++		if (READ_ONCE(ath11k_nss_relay_poll_us))
++			usleep_range(READ_ONCE(ath11k_nss_relay_poll_us),
++				     READ_ONCE(ath11k_nss_relay_poll_us) + READ_ONCE(ath11k_nss_relay_poll_us) / 4 + 1);
++		else if (busy_us && now < busy_until)
++			usleep_range(busy_us, busy_us + busy_us / 4 + 1);
++		else if (fast)
+ 			usleep_range(900, 1100);
+ 		else
+ 			usleep_range(4000, 6000);
+@@ -864,6 +922,23 @@ int ath11k_nss_dl_relay_stats(int lane, struct ath11k_nss_dl_relay_stats *st)
+ 		return -EINVAL;
+ 	spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
+ 	*st = ath11k_nss_dlr[lane].st;
++	ath11k_nss_dlr[lane].st.kick_gap_max_us = 0;	/* read-clear: the maxima since the last read */
++	ath11k_nss_dlr[lane].st.kick_pend_max = 0;
++	ath11k_nss_dlr[lane].st.kick_pend_big = 0;
++	{	/* the live pointers: what the engine published, what the radio has, what it wrote */
++		struct ath11k_nss_dlr_lane *l = &ath11k_nss_dlr[lane];
++
++		if (l->ab && l->tcl && l->tcl->initialized && l->tcl_word) {
++			st->hp_word = readl(l->tcl_word);
++			st->hp_reg = ath11k_hif_read32(l->ab, ath11k_nss_srng_off(l->ab, l->tcl->u.src_ring.hp_addr));
++			st->tp_mem = READ_ONCE(*l->tcl->u.src_ring.tp_addr);
++		}
++		if (l->ab && l->wbm && l->wbm->initialized && l->wbm_word) {
++			st->wbm_hp_mem = READ_ONCE(*l->wbm->u.dst_ring.hp_addr);
++			st->wbm_tp_word = readl(l->wbm_word);
++			st->wbm_tp_reg = ath11k_hif_read32(l->ab, ath11k_nss_srng_off(l->ab, l->wbm->u.dst_ring.tp_addr));
++		}
++	}
+ 	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
+ 	return 0;
+ }
+@@ -2069,3 +2144,67 @@ void ath11k_nss_reset(void)
+ 	pr_info("NSSoff: offload state reset: the radios can be granted again\n");
+ }
+ EXPORT_SYMBOL_GPL(ath11k_nss_reset);
++
++/*
++ * The completion rings' pointer-update thresholds, live. The engine learns of its completions
++ * from a WBM2SW ring's head-pointer shadow, which the target refreshes every
++ * intr_batch_cntr_thres_entries completions or intr_timer_thres_us microseconds (ath11k's TX
++ * defaults: 256 and 1000 us). A lane paced by its own 1 ms tick against a 1 ms shadow refresh is
++ * the suspected cause of the 6 GHz downlink's flat 1.5 Gbit/s state (2026-10-14). Writing either
++ * parameter reprograms every registered device's completion rings; 0 leaves the driver's value.
++ */
++static unsigned int ath11k_nss_wbm_tmr_us;
++static unsigned int ath11k_nss_wbm_batch;
++
++static void ath11k_nss_wbm_thresholds_apply(void)
++{
++	int s, i;
++
++	for (s = 0; s < 4; s++) {
++		struct ath11k_base *ab = ath11k_nss_slot_dev(s);
++
++		if (!ab)
++			continue;
++		for (i = 0; i < ab->hw_params.hal_params->num_tx_rings; i++) {
++			struct hal_srng *w = &ab->hal.srng_list[ab->dp.tx_ring[i].tcl_comp_ring.ring_id];
++			u32 reg_base, val;
++
++			spin_lock_bh(&w->lock);
++			if (!w->initialized) {
++				spin_unlock_bh(&w->lock);
++				continue;
++			}
++			if (ath11k_nss_wbm_tmr_us)
++				w->intr_timer_thres_us = ath11k_nss_wbm_tmr_us;
++			if (ath11k_nss_wbm_batch)
++				w->intr_batch_cntr_thres_entries = ath11k_nss_wbm_batch;
++			reg_base = w->hwreg_base[HAL_SRNG_REG_GRP_R0];
++			val = FIELD_PREP(HAL_REO1_RING_PRDR_INT_SETUP_INTR_TMR_THOLD,
++					 w->intr_timer_thres_us >> 3) |
++			      FIELD_PREP(HAL_REO1_RING_PRDR_INT_SETUP_BATCH_COUNTER_THOLD,
++					 w->intr_batch_cntr_thres_entries * w->entry_size);
++			ath11k_hif_write32(ab, reg_base + HAL_REO1_RING_PRODUCER_INT_SETUP_OFFSET(ab), val);
++			spin_unlock_bh(&w->lock);
++			pr_info("NSSoff: %s completion ring %d: timer %u us, batch %u\n", dev_name(ab->dev), i,
++				w->intr_timer_thres_us, w->intr_batch_cntr_thres_entries);
++		}
++	}
++}
++
++static int ath11k_nss_wbm_param_set(const char *val, const struct kernel_param *kp)
++{
++	int rv = param_set_uint(val, kp);
++
++	if (!rv)
++		ath11k_nss_wbm_thresholds_apply();
++	return rv;
++}
++
++static const struct kernel_param_ops ath11k_nss_wbm_param_ops = {
++	.set = ath11k_nss_wbm_param_set,
++	.get = param_get_uint,
++};
++module_param_cb(nss_wbm_tmr_us, &ath11k_nss_wbm_param_ops, &ath11k_nss_wbm_tmr_us, 0644);
++MODULE_PARM_DESC(nss_wbm_tmr_us, "completion-ring pointer-update timer in us (0 = driver default)");
++module_param_cb(nss_wbm_batch, &ath11k_nss_wbm_param_ops, &ath11k_nss_wbm_batch, 0644);
++MODULE_PARM_DESC(nss_wbm_batch, "completion-ring pointer-update batch in entries (0 = driver default)");

@@ -1,0 +1,135 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: 4-address (WDS) on an ethernet-encap vdev
+
+On an ethernet-encap vdev (the per-device default for a device the offload
+serves) 4-address links passed no data either way; the same radios in
+native-wifi mode carry them. Three gaps, each seen on the air:
+
+- mac80211 hands a 4-address interface native-wifi frames unless the
+  driver sets IEEE80211_OFFLOAD_ENCAP_4ADDR, and such a frame leaves an
+  ethernet-encap vdev with a broken header (the payload's LLC/SNAP where
+  addr3/addr4 belong): the peer drops it. Set the flag with ethernet
+  encap; the frames come down as 802.3.
+- An AP's 802.3 frame for a host behind a 4-address station is looked up
+  by destination, and that host is in no table: nothing reaches it. Send
+  such frames to the station's own address-search entry by index, as a
+  STA vdev does to its AP.
+- Multicast for a 4-address station left as the vdev's 3-address group
+  frame, which the station drops (a host behind it never answered ARP).
+  Send it through the firmware with the station's metadata, as is done
+  for a native-wifi 4-address multicast frame. The check that picks those
+  read an 802.3 frame as an 802.11 header; it no longer does.
+
+Tested on IPQ8074 + QCN9074 (CR1000A) both ways with both ends in ethernet
+mode: a wired host behind a 4-address STA gets a lease through the link,
+answers ARP, and moves ~900 Mbit/s each way (its 1 Gbit/s port); station
+reconnects keep working; native-wifi devices are unchanged.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -575,6 +575,9 @@
+ 
+ 	bool use_4addr_set;
+ 	u16 tcl_metadata;
++	/* the peer's address-search entry, for frames sent to it by index */
++	u16 ast_hash;
++	u16 ast_idx;
+ 
+ 	/* Protected with ar->data_lock */
+ 	enum ath11k_wmi_peer_ps_state peer_ps_state;
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -146,9 +146,20 @@
+ 		     FIELD_PREP(DP_TX_DESC_ID_POOL_ID, pool_id);
+ 	ti.encap_type = ath11k_dp_tx_get_encap_type(arvif, skb);
+ 
+-	if (ieee80211_has_a4(hdr->frame_control) &&
+-	    is_multicast_ether_addr(hdr->addr3) && arsta &&
+-	    arsta->use_4addr_set) {
++	/* Multicast for a 4-address station goes through the firmware with
++	 * the station's metadata, which sends it to the station as a
++	 * 4-address frame: the hardware path sends an 802.3 one only as the
++	 * vdev's 3-address group frame, which the station drops. hdr is an
++	 * 802.11 header only without HW_80211_ENCAP: read on an 802.3 frame,
++	 * a destination starting 78:67 passed for ToDS|FromDS and an IP total
++	 * length of 0x05xx for a multicast addr3, and every full-size frame
++	 * such a station's STA sent went through the firmware at ~130 Mbit/s.
++	 */
++	if (((info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ?
++	     is_multicast_ether_addr(((struct ethhdr *)skb->data)->h_dest) :
++	     (ieee80211_has_a4(hdr->frame_control) &&
++	      is_multicast_ether_addr(hdr->addr3))) &&
++	    arsta && arsta->use_4addr_set) {
+ 		ti.meta_data_flags = arsta->tcl_metadata;
+ 		ti.flags0 |= FIELD_PREP(HAL_TCL_DATA_CMD_INFO1_TO_FW, 1);
+ 	} else {
+@@ -174,6 +185,20 @@
+ 	ti.lmac_id = ar->lmac_id;
+ 	ti.bss_ast_hash = arvif->ast_hash;
+ 	ti.bss_ast_idx = arvif->ast_idx;
++
++	/* An 802.3 frame for a 4-address station: the default search looks
++	 * the destination up, and a host behind the station is in no table.
++	 * Send it to the station's own entry, as a STA vdev does to its AP.
++	 */
++	if (arsta && arsta->use_4addr_set &&
++	    ti.encap_type == HAL_TCL_ENCAP_TYPE_ETHERNET &&
++	    arvif->vdev_type == WMI_VDEV_TYPE_AP &&
++	    ab->hw_params.htt_peer_map_v2) {
++		ti.addr_search_flags = HAL_TX_ADDRX_EN;
++		ti.search_type = HAL_TX_ADDR_SEARCH_INDEX;
++		ti.bss_ast_hash = arsta->ast_hash;
++		ti.bss_ast_idx = arsta->ast_idx;
++	}
+ 	ti.dscp_tid_tbl_idx = 0;
+ 
+ 	if (likely(skb->ip_summed == CHECKSUM_PARTIAL &&
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -7012,19 +7012,25 @@
+ 		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
+ 					IEEE80211_OFFLOAD_DECAP_ENABLED);
+ 
+-	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
++	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) {
+ 		param_value = ATH11K_HW_TXRX_ETHERNET;
+-	else if (test_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags))
++		/* 4-address interfaces too: a native-wifi 4-address frame
++		 * leaves an ethernet-encap vdev with a broken header
++		 */
++		vif->offload_flags |= IEEE80211_OFFLOAD_ENCAP_4ADDR;
++	} else if (test_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags)) {
+ 		param_value = ATH11K_HW_TXRX_RAW;
+-	else
++	} else {
+ 		param_value = ATH11K_HW_TXRX_NATIVE_WIFI;
++	}
+ 
+ 	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+ 					    param_id, param_value);
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to set vdev %d tx encap mode: %d\n",
+ 			    arvif->vdev_id, ret);
+-		vif->offload_flags &= ~IEEE80211_OFFLOAD_ENCAP_ENABLED;
++		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
++					IEEE80211_OFFLOAD_ENCAP_4ADDR);
+ 	}
+ 
+ 	param_id = WMI_VDEV_PARAM_RX_DECAP_TYPE;
+--- a/drivers/net/wireless/ath/ath11k/peer.c
++++ b/drivers/net/wireless/ath/ath11k/peer.c
+@@ -448,6 +448,12 @@
+ 		arvif->ast_hash = peer->ast_hash;
+ 		arvif->ast_idx = peer->hw_peer_id;
+ 	}
++	if (sta) {
++		struct ath11k_sta *arsta = ath11k_sta_to_arsta(sta);
++
++		arsta->ast_hash = peer->ast_hash;
++		arsta->ast_idx = peer->hw_peer_id;
++	}
+ 
+ 	peer->sec_type = HAL_ENCRYPT_TYPE_OPEN;
+ 	peer->sec_type_grp = HAL_ENCRYPT_TYPE_OPEN;

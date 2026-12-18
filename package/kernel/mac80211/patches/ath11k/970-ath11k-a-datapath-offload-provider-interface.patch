@@ -1,0 +1,3192 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: a datapath offload provider interface: rings and buffers handed to an engine
+
+An offload engine -- on IPQ807x the NSS cores, run by the nss-wifi
+driver -- can take over the datapath rings of the ath11k devices it
+serves. This adds the ath11k side of the interface, behind
+CONFIG_ATH11K_NSS_OFFLOAD: off, every hook is an empty inline and ath11k
+builds as without it.
+
+A provider registers struct ath11k_nss_ops
+(<linux/soc/qcom/nss_wifi_ath11k.h>). Each ath11k device takes a slot at
+REO setup and frees it at cleanup; the provider says which devices it
+serves (ops->serves, from the device tree), reads a device's ring
+geometry by slot (ath11k_nss_rings_get: bases, sizes and the physical
+addresses of the head/tail pointers, which is why the bus code records
+the register window's physical address), and is told about vdevs and
+peers as they come and go -- a vdev's TX context when it is set
+(vdev_up) and when the vdev is deleted (vdev_down), so no frame is
+transmitted for a vdev that no longer exists. Registration replays the
+devices present so far.
+
+The engine transmits on TCL data rings of its own. Before the provider
+stages a lane it calls ath11k_nss_tx_reserve_for_stage(): from then on
+the host producer leaves the last TCL ring(s) of a served device alone
+(two on the AHB device, one on a PCIe device), and once the host's
+frames on them have completed the completion handler stops servicing
+them too. The reservation is one-way for the boot. Completions carrying
+the engine's cookie mark are dropped before the idr lookup.
+
+The engine cannot write some of the ring pointers itself (a PCIe
+device's TCL head, any WBM tail): it publishes them in memory and a
+relay thread here writes them to the device
+(ath11k_nss_dl_relay_start/stop). The offload's counters appear in
+debugfs soc_dp_stats.
+
+ath11k_nss_wbm_reset() zeroes a reserved ring's completion ring for a
+stage: the last run's completions are still there and the engine would
+drain them as fresh ones. The ring is ath11k's own memory (coherent, or
+cached and synced here), so no provider has to alias the physical
+address.
+
+The downlink relay (the engine publishes a lane's WBM tail and a PCIe
+lane's TCL head; ath11k writes the registers, which the engine cannot
+reach for a PCIe device) polls from a kernel thread. The engine can also
+ring the core's doorbell to the host: ath11k_nss_dl_relay_kick() relays
+every PCIe lane from that interrupt, and with ath11k_nss_dl_relay_irq(on)
+the thread backs off to the SoC lanes' 5 ms cadence as the backstop. The
+lane table is under a spinlock, shared by the thread and the interrupt.
+
+ath11k_nss_grant() hands the REO destination and refill rings of the
+served devices the provider armed the engine for (g->devices) to the
+engine; a served device left out stays native. From then on each REO
+NAPI poll asks the provider who reaps the ring this poll: the engine
+(the provider relays the pointers through ath11k_nss_reo_relay, which
+keeps the srng state under the ring lock), or the host natively (the
+provider revoked the offload, or its liveness fallback took the rings
+back). A station's 4-way handshake needs no hand-back: the engine
+excepts EAPOL to the host. Going back to native, ath11k_nss_resync() moves the host's
+cached cursors to where the engine left them, adopting the REO entries
+nobody delivered. While the engine owns the refill ring the host does
+not replenish it.
+
+A device that stops under the offload -- its firmware crashed, whether
+or not the recovery succeeds, or its DP rings are about to be freed --
+and the provider's revoke latch the offload off: the engine keeps the
+ring addresses it was armed with. ath11k_nss_reset(), with the
+provider's engine held, clears the latch and the grant so a fresh engine
+can be armed; ath11k_nss_slot_alive() says whether a device's firmware
+is up, which its published tables do not (a device whose recovery failed
+keeps them). A station whose uplink the engine forwards itself is
+stamped active per station (ath11k_nss_sta_active, from the provider's
+flow hit counters) and its inactive_time reported from that stamp, so
+hostapd does not age out an active station -- and an idle one still
+ages out, which one stamp for every station could not give. A device the
+device tree marks for the engine (qcom,nss-offload, ath11k_nss_dt_served)
+gets 4096-entry REO destination rings: the engine reaps in batches behind
+the relay. Other devices keep the stock 2048.
+
+The engine re-posts the buffers it reaps by their cookie, looked up in a
+table the provider keeps. Every refill buffer ath11k maps (replenish,
+fragment reinjection) is reported with its address under the idr lock
+that owns the buffer id, every buffer it takes back is reported gone,
+and the grant seeds the table with the live buffers. The REO reap
+reports a whole poll with the offload state read once.
+
+Cookie bits 17:14 are left to the engine, which stamps a post generation
+there; buffer ids stay below 16384. Buffers the host takes back while it
+reaps natively under the offload are counted per device, so they can be
+handed back at the next grant.
+
+The engine hands buffers back to the host -- exceptions it does not
+handle, through the provider -- and the host hands errored buffers back
+to it:
+
+- ath11k_nss_rx_deliver() takes buffers by cookie and delivers them to
+  mac80211 with the REO metadata the engine passes along;
+  ath11k_nss_rx_alloc() allocates a replacement.
+- While the engine is the only refill producer, the REO, WBM and RXDMA
+  error paths return a buffer to it through the provider
+  (ops->rx_return) instead of freeing and replenishing it: a second
+  producer on the ring would tear descriptors. A return whose descriptor
+  names a different buffer than ath11k holds under the cookie is
+  refused.
+- The grant can give the engine a spare pool, so it keeps the refill
+  ring full while buffers are out in its pipeline; buffers consumed
+  while the host reaped natively are topped up.
+
+---
+--- a/drivers/net/wireless/ath/ath11k/Kconfig
++++ b/drivers/net/wireless/ath/ath11k/Kconfig
+@@ -79,3 +79,16 @@ config ATH11K_CFR
+ 	  to enable, disable, and dump data.
+ 
+ 	  Say Y to enable CFR data dump collection via debugfs.
++
++config ATH11K_NSS_OFFLOAD
++	bool "ath11k NSS Wi-Fi datapath offload support"
++	depends on ATH11K && OF
++	help
++	  Lets an offload engine -- the network subsystem (NSS) cores of
++	  IPQ8074-class SoCs, run by the nss-wifi driver -- take over the
++	  RX/TX datapath rings of the devices it serves. ath11k keeps the
++	  rings and their buffers and exports the primitives the provider
++	  runs the engine with; without a registered provider, or for a
++	  device it does not serve, ath11k runs natively.
++
++	  If unsure, say N.
+--- a/drivers/net/wireless/ath/ath11k/Makefile
++++ b/drivers/net/wireless/ath/ath11k/Makefile
+@@ -29,6 +29,7 @@ ath11k-$(CPTCFG_ATH11K_SPECTRAL) += spec
+ ath11k-$(CONFIG_PM) += wow.o
+ ath11k-$(CONFIG_DEV_COREDUMP) += coredump.o
+ ath11k-$(CPTCFG_ATH11K_CFR) += cfr.o
++ath11k-$(CPTCFG_ATH11K_NSS_OFFLOAD) += nss_offload.o
+ 
+ obj-$(CPTCFG_ATH11K_AHB) += ath11k_ahb.o
+ ath11k_ahb-y += ahb.o
+--- a/drivers/net/wireless/ath/ath11k/ahb.c
++++ b/drivers/net/wireless/ath/ath11k/ahb.c
+@@ -958,6 +958,9 @@ static int ath11k_ahb_setup_resources(st
+ 	}
+ 
+ 	ab->mem = mem;
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++	ab->mem_phys = mem_res->start;
++#endif
+ 	ab->mem_len = resource_size(mem_res);
+ 
+ 	return 0;
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -18,6 +18,7 @@
+ #include "hif.h"
+ #include "wow.h"
+ #include "fw.h"
++#include "nss_offload.h"
+ 
+ unsigned int ath11k_debug_mask;
+ EXPORT_SYMBOL(ath11k_debug_mask);
+@@ -2578,6 +2579,9 @@ void ath11k_core_pre_reconfigure_recover
+ 	ab->stats.fw_crash_counter++;
+ 	spin_unlock_bh(&ab->base_lock);
+ 
++	/* the offload engine off this device first: a recovery may never get to the DP free */
++	ath11k_nss_pdev_teardown(ab);
++
+ 	for (i = 0; i < ab->num_radios; i++) {
+ 		pdev = &ab->pdevs[i];
+ 		ar = pdev->ar;
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -585,6 +585,13 @@ struct ath11k_sta {
+ 
+ 	u32 bw_prev;
+ 
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++	/* jiffies when the engine last forwarded this station's uplink itself (0: never);
++	 * mac80211 never sees those frames (ath11k_nss_sta_active)
++	 */
++	unsigned long nss_last_rx;
++#endif
++
+ #ifdef CPTCFG_ATH11K_CFR
+ 	struct ath11k_per_peer_cfr_capture cfr_capture;
+ #endif
+@@ -946,6 +953,23 @@ struct ath11k_soc_dp_stats {
+ 	atomic_t rx_buf_overrun;
+ };
+ 
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++/* the offload's ath11k-side events (ath11k_base.nss_stats, debugfs soc_dp_stats) */
++enum ath11k_nss_stat {
++	ATH11K_NSS_STAT_TX_COMPL_SKIPPED,	/* completions of firmware-injected frames */
++	ATH11K_NSS_STAT_REAP_QUIESCED,		/* native REO reaps while the firmware stood down */
++	ATH11K_NSS_STAT_REAP_ARMED,		/* ... while it still reaped: never expected */
++	ATH11K_NSS_STAT_HOST_FREE_ARMED,	/* RX buffers taken back while it owned refill */
++	ATH11K_NSS_STAT_HO_ADOPTED,		/* REO entries resumed from its published TP */
++	ATH11K_NSS_STAT_HO_RINGS_HP,		/* rings resumed at HP (lossy) */
++	ATH11K_NSS_STAT_HO_TOPUP,		/* spares handed back at a grant */
++	ATH11K_NSS_STAT_RET,			/* buffers handed back, + ATH11K_NSS_RBR_* */
++	ATH11K_NSS_STAT_REFUSED = ATH11K_NSS_STAT_RET + 4,	/* named another buffer */
++	ATH11K_NSS_STAT_STALE = ATH11K_NSS_STAT_REFUSED + 4,	/* cookie with no buffer */
++	ATH11K_NSS_STATS = ATH11K_NSS_STAT_STALE + 4,
++};
++#endif
++
+ struct ath11k_msi_user {
+ 	char *name;
+ 	int num_vectors;
+@@ -986,6 +1010,12 @@ struct ath11k_base {
+ 	struct ath11k_dp dp;
+ 
+ 	void __iomem *mem;
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++	phys_addr_t mem_phys;		/* phys of the register window: the engine's pointer math */
++	int nss_slot1;			/* offload slot + 1 (0 = none): a hint, checked on use */
++	bool nss_tx_drained;		/* its reserved TCL rings have drained (ath11k_nss_tx_drained_dev) */
++	atomic_t nss_stats[ATH11K_NSS_STATS];
++#endif
+ 	void __iomem *mem_ce;
+ 	unsigned long mem_len;
+ 
+@@ -1417,4 +1447,16 @@ static inline const char *ath11k_bus_str
+ 
+ void ath11k_core_pm_notifier_unregister(struct ath11k_base *ab);
+ 
++
++/*
++ * The device tree marks a device an offload engine serves (qcom,nss-offload on its node, the
++ * same node the engine's lanes name): that device gets REO rings sized for the engine's batched
++ * reap and defaults to 802.3 decap, the frames the engine forwards. Per device, decided at the
++ * device's setup, independent of whether the engine's driver has loaded yet.
++ */
++static inline bool ath11k_nss_dt_served(struct ath11k_base *ab)
++{
++	return ab->dev->of_node && of_property_read_bool(ab->dev->of_node, "qcom,nss-offload");
++}
++
+ #endif /* _CORE_H_ */
+--- a/drivers/net/wireless/ath/ath11k/debugfs.c
++++ b/drivers/net/wireless/ath/ath11k/debugfs.c
+@@ -15,6 +15,7 @@
+ #include "hal_rx.h"
+ #include "dp_tx.h"
+ #include "debugfs_htt_stats.h"
++#include "nss_offload.h"
+ #include "peer.h"
+ #include "hif.h"
+ 
+@@ -701,6 +702,7 @@ static ssize_t ath11k_debugfs_dump_soc_d
+ 			 atomic_read(&soc_stats->rx_bad_skb_refused));
+ 	len += scnprintf(buf + len, size - len, "RX buf overrun: %d\n",
+ 			 atomic_read(&soc_stats->rx_buf_overrun));
++	len = ath11k_nss_debugfs_soc_stats(ab, buf, len, size);
+ 	len += scnprintf(buf + len, size - len, "RXDMA errors:\n");
+ 	for (i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX; i++)
+ 		len += scnprintf(buf + len, size - len, "%s: %u\n",
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -12,6 +12,7 @@
+ #include "debug.h"
+ #include "dp_rx.h"
+ #include "peer.h"
++#include "nss_offload.h"
+ 
+ static void ath11k_dp_htt_htc_tx_complete(struct ath11k_base *ab,
+ 					  struct sk_buff *skb)
+@@ -778,8 +779,18 @@ int ath11k_dp_service_srng(struct ath11k
+ 	int work_done = 0;
+ 	int i, j;
+ 	int tot_work_done = 0;
++	/* the TCL rings reserved for the offload engine, once the host's own frames drained */
++	bool nss_tx_reserved = ath11k_nss_tx_drained_dev(ab);
+ 
+ 	for (i = 0; i < ab->hw_params.hal_params->num_tx_rings; i++) {
++		/*
++		 * The engine reaps the completion rings of the TCL rings it transmits on
++		 * (ath11k_nss_tx_rsvd_first): two consumers on one ring race, and ath11k would
++		 * see the engine's completions as unknown msdu_ids. A device that never takes
++		 * part in the offload keeps every ring.
++		 */
++		if (nss_tx_reserved && i >= ath11k_nss_tx_rsvd_first(ab))
++			continue;
+ 		if (BIT(ab->hw_params.hal_params->tcl2wbm_rbm_map[i].wbm_ring_num) &
+ 		    ab->hw_params.ring_mask->tx[grp_id])
+ 			ath11k_dp_tx_completion_handler(ab, i);
+@@ -856,6 +867,13 @@ int ath11k_dp_service_srng(struct ath11k
+ 				struct ath11k_pdev_dp *dp = &ar->dp;
+ 				struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
+ 
++				/*
++				 * The engine is the only producer into this refill ring: a
++				 * replenish here would be a second producer on a single-producer
++				 * ring, posting buffers the engine may have posted already.
++				 */
++				if (ath11k_nss_owns_refill(ab))
++					continue;
+ 				hal_params = ab->hw_params.hal_params;
+ 				ath11k_dp_rxbufs_replenish(ab, id, rx_ring, 0,
+ 							   hal_params->rx_buf_rbm);
+@@ -1005,6 +1023,8 @@ void ath11k_dp_vdev_tx_attach(struct ath
+ 	arvif->tcl_metadata &= ~HTT_TCL_META_DATA_VALID_HTT;
+ 
+ 	ath11k_dp_update_vdev_search(arvif);
++
++	ath11k_dp_nss_publish_vdev(ar, arvif);
+ }
+ 
+ static int ath11k_dp_tx_pending_cleanup(int buf_id, void *skb, void *ctx)
+--- a/drivers/net/wireless/ath/ath11k/dp.h
++++ b/drivers/net/wireless/ath/ath11k/dp.h
+@@ -211,6 +211,9 @@ struct ath11k_pdev_dp {
+ #define DP_TCL_STATUS_RING_SIZE		32
+ #define DP_REO_DST_RING_MAX		4
+ #define DP_REO_DST_RING_SIZE		2048
++/* a device an offload engine serves (ath11k_nss_dt_served): the engine reaps in batches behind
++ * the host's relay of the ring's pointers, so its REO destination rings hold twice the entries */
++#define DP_REO_DST_RING_SIZE_NSS	4096
+ #define DP_REO_REINJECT_RING_SIZE	32
+ #define DP_RX_RELEASE_RING_SIZE		1024
+ #define DP_REO_EXCEPTION_RING_SIZE	128
+@@ -269,7 +272,19 @@ struct ath11k_pdev_dp {
+ #define ATH11K_RX_BUF_GUARD		256
+ #define ATH11K_MON_STATUS_GUARD_POISON	0x5au
+ 
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++/* buf_id is 14 bits: every rx idr allocates below 16384 (the largest window is
++ * bufs_max * 3 + 1 = 12289 for the 4096-entry refill ring). Cookie bits 17:14 are
++ * left to the NSS offload firmware, which stamps a per-buffer post generation
++ * there so a completion from an earlier post of the same buffer can be told
++ * from the current one. The host ignores them everywhere it decodes a buf_id
++ * and always posts them as 0.
++ */
++#define DP_RXDMA_BUF_COOKIE_BUF_ID	GENMASK(13, 0)
++#define DP_RXDMA_BUF_COOKIE_FW_GEN	GENMASK(17, 14)
++#else
+ #define DP_RXDMA_BUF_COOKIE_BUF_ID	GENMASK(17, 0)
++#endif
+ #define DP_RXDMA_BUF_COOKIE_PDEV_ID	GENMASK(20, 18)
+ 
+ #define DP_HW2SW_MACID(mac_id) ((mac_id) ? ((mac_id) - 1) : 0)
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -18,6 +18,7 @@
+ #include "hal_rx.h"
+ #include "dp_tx.h"
+ #include "peer.h"
++#include "nss_offload.h"
+ 
+ #define ATH11K_DP_RX_FRAGMENT_TIMEOUT_MS (2 * HZ)
+ 
+@@ -349,14 +350,34 @@ static int ath11k_dp_purge_mon_ring(stru
+  * natively (auto-quiesce window) the guard test read an uninitialised byte past the data --
+  * spurious rx_buf_overrun warnings, and the overrun protection eroded with every exception.
+  * Aligned, guard-poisoned, not yet mapped. */
+-static struct sk_buff *ath11k_dp_rx_alloc_guarded_skb(void)
++struct sk_buff *ath11k_dp_rx_alloc_guarded_skb(bool long_lived)
+ {
+ 	struct sk_buff *skb;
+ 
+ 	/* ★ TAIL GUARD: keep skb_shared_info out of the MAC's reach and make an
+ 	 * overrun detectable at reap instead of as a fault in a later free. */
+-	skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE +
+-			    ATH11K_RX_BUF_GUARD);
++	/*
++	 * An offload engine recycles the buffers it is given for good. A page-fragment buffer
++	 * keeps its whole fragment page allocated until every buffer carved from it is freed, so
++	 * each long-lived one pins a page the short-lived buffers beside it were freed from: a
++	 * slow growth with no bound. A long-lived buffer gets a page of its own instead -- freed
++	 * with it, and the same 4 KiB whatever the slab allocator's debug options cost.
++	 */
++	if (long_lived) {
++		struct page *page = alloc_page(GFP_ATOMIC);
++
++		BUILD_BUG_ON(NET_SKB_PAD + DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE +
++			     ATH11K_RX_BUF_GUARD + SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) >
++			     PAGE_SIZE);
++		skb = page ? build_skb(page_address(page), PAGE_SIZE) : NULL;
++		if (skb)
++			skb_reserve(skb, NET_SKB_PAD);
++		else if (page)
++			__free_page(page);
++	} else {
++		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE +
++				    ATH11K_RX_BUF_GUARD);
++	}
+ 	if (!skb)
+ 		return NULL;
+ 	if (!IS_ALIGNED((unsigned long)skb->data, DP_RX_BUFFER_ALIGN_SIZE))
+@@ -381,8 +402,15 @@ int ath11k_dp_rxbufs_replenish(struct at
+ 	int buf_id;
+ 	u32 cookie;
+ 	dma_addr_t paddr;
++	int ho_slot;
++	int ho_posted = 0;	/* settled once per call, not per buffer */
++	bool nss_refill = ath11k_nss_refill_ring(ab, mac_id, rx_ring);
+ 
+ 	req_entries = min(req_entries, rx_ring->bufs_max);
++	/* a native post into the engine's refill ring replaces a buffer the host took back (the
++	 * handoff deficit)
++	 */
++	ho_slot = ath11k_nss_ho_slot(ab, mac_id, nss_refill);
+ 
+ 	srng = &ab->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
+ 
+@@ -398,7 +426,7 @@ int ath11k_dp_rxbufs_replenish(struct at
+ 	num_remain = req_entries;
+ 
+ 	while (num_remain > 0) {
+-		skb = ath11k_dp_rx_alloc_guarded_skb();
++		skb = ath11k_dp_rx_alloc_guarded_skb(nss_refill);	/* the engine's ring: kept */
+ 		if (!skb)
+ 			break;
+ 
+@@ -411,6 +439,12 @@ int ath11k_dp_rxbufs_replenish(struct at
+ 		spin_lock_bh(&rx_ring->idr_lock);
+ 		buf_id = idr_alloc(&rx_ring->bufs_idr, skb, 1,
+ 				   (rx_ring->bufs_max * 3) + 1, GFP_ATOMIC);
++		/* the table entry is published under the lock that owns buf_id: outside it, a
++		 * concurrent free's clear could land after this stamp and leave a live cookie
++		 * with no entry
++		 */
++		if (nss_refill && buf_id > 0)
++			ath11k_nss_buftab_set(ab, mac_id, buf_id, paddr);
+ 		spin_unlock_bh(&rx_ring->idr_lock);
+ 		if (buf_id <= 0)
+ 			goto fail_dma_unmap;
+@@ -427,17 +461,22 @@ int ath11k_dp_rxbufs_replenish(struct at
+ 		num_remain--;
+ 
+ 		ath11k_hal_rx_buf_addr_info_set(desc, paddr, cookie, mgr);
++		ho_posted++;
+ 	}
+ 
+ 	ath11k_hal_srng_access_end(ab, srng);
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
++	ath11k_nss_ho_posted(ho_slot, mac_id, ho_posted);
++
+ 	return req_entries - num_remain;
+ 
+ fail_idr_remove:
+ 	spin_lock_bh(&rx_ring->idr_lock);
+ 	idr_remove(&rx_ring->bufs_idr, buf_id);
++	if (nss_refill)		/* retract the binding stamped above, same lock */
++		ath11k_nss_buftab_clr(ab, mac_id, (u32)buf_id);
+ 	spin_unlock_bh(&rx_ring->idr_lock);
+ fail_dma_unmap:
+ 	dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
+@@ -449,6 +488,8 @@ fail_free_skb:
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
++	ath11k_nss_ho_posted(ho_slot, mac_id, ho_posted);
++
+ 	return req_entries - num_remain;
+ }
+ 
+@@ -560,6 +601,8 @@ void ath11k_dp_pdev_reo_cleanup(struct a
+ 
+ 	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
+ 		ath11k_dp_srng_cleanup(ab, &dp->reo_dst_ring[i]);
++
++	ath11k_dp_nss_relay_free(ab);	/* the device leaves its offload slot */
+ }
+ 
+ int ath11k_dp_pdev_reo_setup(struct ath11k_base *ab)
+@@ -571,13 +614,15 @@ int ath11k_dp_pdev_reo_setup(struct ath1
+ 	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
+ 		ret = ath11k_dp_srng_setup(ab, &dp->reo_dst_ring[i],
+ 					   HAL_REO_DST, i, 0,
+-					   DP_REO_DST_RING_SIZE);
++					   ath11k_nss_dt_served(ab) ?
++					   DP_REO_DST_RING_SIZE_NSS : DP_REO_DST_RING_SIZE);
+ 		if (ret) {
+ 			ath11k_warn(ab, "failed to setup reo_dst_ring\n");
+ 			goto err_reo_cleanup;
+ 		}
+ 	}
+ 
++	ath11k_nss_reo_setup(ab);
+ 	return 0;
+ 
+ err_reo_cleanup:
+@@ -2656,10 +2701,10 @@ free_out:
+ 	return ret;
+ }
+ 
+-static void ath11k_dp_rx_process_received_packets(struct ath11k_base *ab,
+-						  struct napi_struct *napi,
+-						  struct sk_buff_head *msdu_list,
+-						  int mac_id)
++void ath11k_dp_rx_process_received_packets(struct ath11k_base *ab,
++					   struct napi_struct *napi,
++					   struct sk_buff_head *msdu_list,
++					   int mac_id)
+ {
+ 	struct sk_buff *msdu;
+ 	struct ath11k *ar;
+@@ -2714,6 +2759,12 @@ int ath11k_dp_process_rx(struct ath11k_b
+ 	u8 desc_rbm;
+ 	u32 cookie;
+ 	int i;
++	struct ath11k_nss_clr_batch nss_clr;	/* offload state read once per poll */
++
++	ath11k_nss_clr_batch_init(&nss_clr);
++
++	if (unlikely(ath11k_nss_active()) && ath11k_nss_rx_poll(ab, napi, ring_id))
++		return 0;	/* the relay path consumed this ring */
+ 
+ 	for (i = 0; i < MAX_RADIOS; i++)
+ 		__skb_queue_head_init(&msdu_list[i]);
+@@ -2784,6 +2835,7 @@ try_again:
+ 			continue;
+ 		}
+ 
++		ath11k_nss_buftab_clr_batch(ab, &nss_clr, mac_id, buf_id);
+ 		idr_remove(&rx_ring->bufs_idr, buf_id);
+ 		spin_unlock_bh(&rx_ring->idr_lock);
+ 
+@@ -2862,6 +2914,8 @@ try_again:
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
++	ath11k_nss_clr_batch_flush(ab, &nss_clr);
++
+ 	if (unlikely(!total_msdu_reaped))
+ 		goto exit;
+ 
+@@ -3825,6 +3879,12 @@ static int ath11k_dp_rx_h_defrag_reo_rei
+ 	cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_PDEV_ID, dp->mac_id) |
+ 		 FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, buf_id);
+ 
++	/* the engine re-posts a reaped buffer by its table entry, so a reinjected fragment's
++	 * buffer is published like every other refill buffer; without it the engine falls
++	 * back to a stale address for this id
++	 */
++	ath11k_nss_buftab_set(ab, dp->mac_id, buf_id, paddr);
++
+ 	ath11k_hal_rx_buf_addr_info_set(msdu0, paddr, cookie,
+ 					ab->hw_params.hal_params->rx_buf_rbm);
+ 
+@@ -3870,6 +3930,7 @@ static int ath11k_dp_rx_h_defrag_reo_rei
+ 
+ err_free_idr:
+ 	spin_lock_bh(&rx_refill_ring->idr_lock);
++	ath11k_nss_buftab_clr(ab, dp->mac_id, buf_id);
+ 	idr_remove(&rx_refill_ring->bufs_idr, buf_id);
+ 	spin_unlock_bh(&rx_refill_ring->idr_lock);
+ err_unmap_dma:
+@@ -4090,7 +4151,8 @@ out_unlock:
+ }
+ 
+ static int
+-ath11k_dp_process_rx_err_buf(struct ath11k *ar, u32 *ring_desc, int buf_id, bool drop)
++ath11k_dp_process_rx_err_buf(struct ath11k *ar, u32 *ring_desc, int buf_id, bool drop,
++			     dma_addr_t want)
+ {
+ 	struct ath11k_pdev_dp *dp = &ar->dp;
+ 	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
+@@ -4101,6 +4163,28 @@ ath11k_dp_process_rx_err_buf(struct ath1
+ 	u16 msdu_len;
+ 	u32 hal_rx_desc_sz = ar->ab->hw_params.hal_desc_sz;
+ 
++	/*
++	 * The engine is the refill producer: the errored buffer goes back to it (it re-posts by
++	 * cookie, and freeing the skb would leave the cookie naming a freed buffer). Returns 1,
++	 * so the caller counts NAPI work but owes no replenish.
++	 */
++	if (ath11k_nss_fastpath_active() &&
++	    ath11k_nss_rbr_return(ar->ab, ar->pdev_idx, buf_id, want, ATH11K_NSS_RBR_REO)) {
++		/*
++		 * Limitation: a fragment (drop == 0) is returned like any other errored buffer,
++		 * so fragmented MPDUs are never reassembled under the fast path; its link
++		 * descriptor, kept for the reassembly that does not happen, goes back here.
++		 */
++		if (!drop) {
++			ath11k_dbg(ar->ab, ATH11K_DBG_DATA,
++				   "nss: rx fragment buf_id %d returned to the engine, not reassembled\n",
++				   buf_id);
++			ath11k_dp_rx_link_desc_return(ar->ab, ring_desc,
++						      HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
++		}
++		return 1;
++	}
++
+ 	spin_lock_bh(&rx_ring->idr_lock);
+ 	msdu = idr_find(&rx_ring->bufs_idr, buf_id);
+ 	if (!msdu) {
+@@ -4110,6 +4194,7 @@ ath11k_dp_process_rx_err_buf(struct ath1
+ 		return -EINVAL;
+ 	}
+ 
++	ath11k_nss_buftab_clr(ar->ab, ar->pdev_idx, buf_id);
+ 	idr_remove(&rx_ring->bufs_idr, buf_id);
+ 	spin_unlock_bh(&rx_ring->idr_lock);
+ 
+@@ -4163,6 +4248,7 @@ int ath11k_dp_process_rx_err(struct ath1
+ 			     int budget)
+ {
+ 	u32 msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
++	dma_addr_t msdu_paddrs[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
+ 	struct dp_link_desc_bank *link_desc_banks;
+ 	enum hal_rx_buf_return_buf_manager rbm;
+ 	int tot_n_bufs_reaped, quota, ret, i;
+@@ -4208,7 +4294,7 @@ int ath11k_dp_process_rx_err(struct ath1
+ 		link_desc_va = link_desc_banks[desc_bank].vaddr +
+ 			       (paddr - link_desc_banks[desc_bank].paddr);
+ 		ath11k_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus, msdu_cookies,
+-						 NULL, &rbm);
++						 msdu_paddrs, &rbm);
+ 		if (rbm != HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST &&
+ 		    rbm != HAL_RX_BUF_RBM_SW1_BM &&
+ 		    rbm != HAL_RX_BUF_RBM_SW3_BM) {
+@@ -4248,9 +4334,13 @@ int ath11k_dp_process_rx_err(struct ath1
+ 
+ 			ar = ab->pdevs[mac_id].ar;
+ 
+-			if (!ath11k_dp_process_rx_err_buf(ar, desc, buf_id, drop)) {
++			ret = ath11k_dp_process_rx_err_buf(ar, desc, buf_id, drop,
++							   msdu_paddrs[i]);
++			if (ret == 0) {		/* the host took it: it owes a replenish */
+ 				n_bufs_reaped[mac_id]++;
+ 				tot_n_bufs_reaped++;
++			} else if (ret > 0) {	/* returned to the engine: no replenish */
++				tot_n_bufs_reaped++;
+ 			}
+ 		}
+ 
+@@ -4539,6 +4629,28 @@ int ath11k_dp_rx_process_wbm_err(struct
+ 		buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
+ 
++		/* the engine is the refill producer: the buffer goes back to it (see above) */
++		if (ath11k_nss_fastpath_active() &&
++		    ath11k_nss_rbr_return(ab, mac_id, buf_id,
++					  ath11k_nss_wbm_buf_pa(rx_desc),
++					  ATH11K_NSS_RBR_WBM)) {
++			/* Classify before the re-post: the stock path below never runs
++			 * for these, so its per-reason histograms read zero under offload
++			 * while this is where the uplink's only visible loss lands.
++			 */
++			if (err_info.err_rel_src == HAL_WBM_REL_SRC_MODULE_REO &&
++			    err_info.push_reason == HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED &&
++			    err_info.err_code < HAL_REO_DEST_RING_ERROR_CODE_MAX)
++				ab->soc_stats.reo_error[err_info.err_code]++;
++			else if (err_info.err_rel_src == HAL_WBM_REL_SRC_MODULE_RXDMA &&
++				 err_info.err_code < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX)
++				ab->soc_stats.rxdma_error[err_info.err_code]++;
++
++			total_num_buffs_reaped++;	/* NAPI work; no delivery, no replenish */
++			budget--;
++			continue;
++		}
++
+ 		ar = ab->pdevs[mac_id].ar;
+ 		rx_ring = &ar->dp.rx_refill_buf_ring;
+ 
+@@ -4551,6 +4663,7 @@ int ath11k_dp_rx_process_wbm_err(struct
+ 			continue;
+ 		}
+ 
++		ath11k_nss_buftab_clr(ab, mac_id, buf_id);
+ 		idr_remove(&rx_ring->bufs_idr, buf_id);
+ 		spin_unlock_bh(&rx_ring->idr_lock);
+ 
+@@ -4669,6 +4782,13 @@ int ath11k_dp_process_rxdma_err(struct a
+ 			buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID,
+ 					   msdu_cookies[i]);
+ 
++			/* the engine is the refill producer: the buffer goes back to it */
++			if (ath11k_nss_fastpath_active() &&
++			    ath11k_nss_rbr_return(ab, ar->pdev_idx, buf_id, msdu_paddrs[i],
++						  ATH11K_NSS_RBR_RXDMA)) {
++				continue;
++			}
++
+ 			spin_lock_bh(&rx_ring->idr_lock);
+ 			skb = idr_find(&rx_ring->bufs_idr, buf_id);
+ 			if (!skb) {
+@@ -4701,6 +4821,7 @@ int ath11k_dp_process_rxdma_err(struct a
+ 				continue;
+ 			}
+ 
++			ath11k_nss_buftab_clr(ab, ar->pdev_idx, buf_id);
+ 			idr_remove(&rx_ring->bufs_idr, buf_id);
+ 			spin_unlock_bh(&rx_ring->idr_lock);
+ 
+@@ -4810,6 +4931,8 @@ void ath11k_dp_rx_pdev_free(struct ath11
+ {
+ 	struct ath11k *ar = ab->pdevs[mac_id].ar;
+ 
++	ath11k_nss_pdev_teardown(ab);
++
+ 	ath11k_dp_rx_pdev_srng_free(ar);
+ 	ath11k_dp_rxdma_pdev_buf_free(ar);
+ }
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -11,6 +11,7 @@
+ #include "hw.h"
+ #include "peer.h"
+ #include "mac.h"
++#include "nss_offload.h"
+ 
+ static enum hal_tcl_encap_type
+ ath11k_dp_tx_get_encap_type(struct ath11k_vif *arvif, struct sk_buff *skb)
+@@ -98,6 +99,7 @@ int ath11k_dp_tx(struct ath11k *ar, stru
+ 	u32 ring_selector = 0;
+ 	u8 ring_map = 0;
+ 	bool tcl_ring_retry;
++	u8 nss_sel_rings;
+ 
+ 	if (unlikely(test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags)))
+ 		return -ESHUTDOWN;
+@@ -110,10 +112,12 @@ int ath11k_dp_tx(struct ath11k *ar, stru
+ 
+ 	ring_selector = ab->hw_params.hw_ops->get_ring_selector(skb);
+ 
++	nss_sel_rings = ath11k_nss_tx_host_rings(ab, num_tx_rings);
++
+ tcl_ring_sel:
+ 	tcl_ring_retry = false;
+ 
+-	ti.ring_id = ring_selector % num_tx_rings;
++	ti.ring_id = ring_selector % nss_sel_rings;
+ 	ti.rbm_id = ab->hw_params.hal_params->tcl2wbm_rbm_map[ti.ring_id].rbm_id;
+ 
+ 	ring_map |= BIT(ti.ring_id);
+@@ -126,7 +130,7 @@ tcl_ring_sel:
+ 	spin_unlock_bh(&tx_ring->tx_idr_lock);
+ 
+ 	if (unlikely(ret < 0)) {
+-		if (ring_map == (BIT(num_tx_rings) - 1) ||
++		if (ring_map == (BIT(nss_sel_rings) - 1) ||
+ 		    !ab->hw_params.tcl_ring_retry) {
+ 			atomic_inc(&ab->soc_stats.tx_err.misc_fail);
+ 			return -ENOSPC;
+@@ -244,8 +248,8 @@ tcl_ring_sel:
+ 		 * checking this ring earlier for each pkt tx.
+ 		 * Restart ring selection if some rings are not checked yet.
+ 		 */
+-		if (unlikely(ring_map != (BIT(num_tx_rings)) - 1) &&
+-		    ab->hw_params.tcl_ring_retry && num_tx_rings > 1) {
++		if (unlikely(ring_map != (BIT(nss_sel_rings)) - 1) &&
++		    ab->hw_params.tcl_ring_retry && nss_sel_rings > 1) {
+ 			tcl_ring_retry = true;
+ 			ring_selector++;
+ 		}
+@@ -735,6 +739,9 @@ void ath11k_dp_tx_completion_handler(str
+ 		mac_id = FIELD_GET(DP_TX_DESC_ID_MAC_ID, desc_id);
+ 		msdu_id = FIELD_GET(DP_TX_DESC_ID_MSDU_ID, desc_id);
+ 
++		if (unlikely(ath11k_nss_tx_compl_foreign(ab, msdu_id)))
++			continue;	/* the engine's frame: not ours, never look it up */
++
+ 		if (unlikely(ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW)) {
+ 			ath11k_dp_tx_process_htt_tx_complete(ab,
+ 							     (void *)tx_status,
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -22,6 +22,7 @@
+ #include "testmode.h"
+ #include "peer.h"
+ #include "debugfs_sta.h"
++#include "nss_offload.h"
+ #include "hif.h"
+ #include "wow.h"
+ 
+@@ -7498,6 +7499,7 @@ static void ath11k_mac_op_remove_interfa
+ 				    arvif->vdev_id, ret);
+ 	}
+ 
++	ath11k_dp_nss_unpublish_vdev(ar, arvif);	/* before the id can be reused */
+ 	ret = ath11k_mac_vdev_delete(ar, arvif);
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to delete vdev %d: %d\n",
+@@ -9608,6 +9610,8 @@ static void ath11k_mac_op_sta_statistics
+ 		sinfo->signal_avg += ATH11K_DEFAULT_NOISE_FLOOR;
+ 
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
++
++	ath11k_nss_sta_statistics(ar, arsta, sinfo);
+ }
+ 
+ #if IS_ENABLED(CONFIG_IPV6)
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.c
+@@ -0,0 +1,2149 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/*
++ * Datapath offload: the ath11k side of handing a device's REO, refill and TCL rings to an
++ * offload engine (the IPQ807x NSS firmware, run by a provider driver, nss-wifi). ath11k keeps
++ * the rings and their buffers; the provider registers ath11k_nss_ops, runs the engine's protocol
++ * and calls the ring primitives exported here. The rest of ath11k calls the hooks declared in
++ * nss_offload.h.
++ */
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/skbuff.h>
++#include <linux/soc/qcom/nss_wifi_ath11k.h>	/* the provider interface */
++#include <linux/soc/qcom/nss_abi_wifi.h>	/* NSS_BUFTAB_IDS: the provider's buffer table */
++#include "core.h"
++#include "debug.h"
++#include "hal_desc.h"
++#include "hw.h"
++#include "dp_rx.h"
++#include "hal_rx.h"
++#include "dp_tx.h"
++#include "peer.h"
++#include "hif.h"
++#include "rx_desc.h"
++#include <linux/dma-mapping.h>
++#include "nss_offload.h"
++
++static struct ath11k_base *ath11k_nss_slot_ab[4];	/* the device in each slot */
++
++/*
++ * The refill buffer ids the offload allocates (a replacement for an excepted buffer, the spare
++ * pool): the cookie's buf_id field, within the provider's buffer table the engine re-posts
++ * from. Wider than the native replenish's idr window (bufs_max * 3 + 1), which a spare pool as
++ * large as two rings fills, leaving no id for a replacement.
++ */
++#define ATH11K_NSS_BUF_ID_END	min_t(u32, FIELD_MAX(DP_RXDMA_BUF_COOKIE_BUF_ID) + 1, NSS_BUFTAB_IDS)
++
++/*
++ * The spare RX pool. The engine keeps the refill ring full from a free pool larger than the
++ * ring, so a buffer out in its pipeline never leaves a previous-lap entry where the MAC reads
++ * next. The grant names how many extra buffers each logical pdev gets: allocated like a
++ * replenish (idr and buffer table, so exceptions, error returns and teardown see ordinary RX
++ * buffers) and handed over through the provider's return ring. Once per device; the idr frees
++ * them with the ring. Only for an engine that fills to its tail: one that writes every return
++ * straight into the ring would overwrite unconsumed entries.
++ */
++static unsigned int ath11k_nss_spare_bufs;	/* the grant's spare_bufs */
++static unsigned int ath11k_nss_spare_mask;	/* the grant's spare_lpdevs */
++static bool ath11k_nss_spares_seeded[4];	/* the grant's spares handed over, per slot */
++
++/*
++ * Is this device one the offload engine drives? Every host path that reaches into state the
++ * engine owns is gated on this; a path that forgets it hands the engine another device's
++ * address, or takes a ring away from a device the engine never touches. The provider says which
++ * devices are served (ops->serves), at a device's setup and at its registration: BIT(slot) per
++ * served device (ath11k_nss_served_mask). Until the grant every served device is driven; the
++ * grant narrows it to the devices the engine was armed for, ath11k_nss_reset() widens it again.
++ */
++static unsigned int ath11k_nss_dev_mask;
++static unsigned int ath11k_nss_served_mask;
++static const struct ath11k_nss_ops __rcu *ath11k_nss_ops;	/* the registered provider */
++/* its context, for every op: set before the ops are published, cleared after the last reader */
++static void *ath11k_nss_priv;
++
++/*
++ * Registration against the process-context calls into the provider (vdev, station, device
++ * events); the softirq paths read the ops under RCU.
++ */
++static DEFINE_MUTEX(ath11k_nss_ops_lock);
++
++/*
++ * One slot per ath11k device (the AHB SoC radio and a PCIe card coexist). A device keeps its
++ * slot across a re-probe or a firmware restart (ath11k_nss_slot_get), so the engine keeps
++ * reading the slot it was armed with.
++ */
++static DEFINE_SPINLOCK(ath11k_nss_slot_lock);
++
++static int ath11k_nss_slot_of(struct ath11k_base *ab)
++{
++	int i = READ_ONCE(ab->nss_slot1) - 1;
++
++	/*
++	 * Called several times per RX buffer and TX frame, so the slot is cached in the device.
++	 * The cache is only a hint, trusted while the table still names this device there; a
++	 * released or reassigned slot falls back to the walk.
++	 */
++	if (i >= 0 && i < 4 && READ_ONCE(ath11k_nss_slot_ab[i]) == ab)
++		return i;
++	for (i = 0; i < 4; i++)
++		if (ath11k_nss_slot_ab[i] == ab)
++			return i;
++	return -1;
++}
++
++static inline bool ath11k_nss_dev_offloaded(struct ath11k_base *ab)
++{
++	int slot = ab ? ath11k_nss_slot_of(ab) : -1;
++
++	return slot >= 0 && (READ_ONCE(ath11k_nss_dev_mask) & BIT(slot));
++}
++
++/*
++ * The device in a slot. Lockless, like ath11k_nss_slot_of(): it runs in softirq (the NAPI relay,
++ * the exception deliver, the RX-error return) as well as in process context, and the slot lock
++ * is taken without disabling BH by the process-context writers -- a softirq spinning on it
++ * while the interrupted holder cannot run is a hard deadlock. A slot only changes at a device's
++ * setup and teardown, and the teardown waits out the provider (device_down) before the device
++ * goes.
++ */
++static struct ath11k_base *ath11k_nss_slot_dev(int slot)
++{
++	if (slot < 0 || slot >= 4)
++		return NULL;
++	return READ_ONCE(ath11k_nss_slot_ab[slot]);
++}
++
++/* does the registered provider serve this device? (none registered: no) */
++static bool ath11k_nss_served(struct ath11k_base *ab)
++{
++	const struct ath11k_nss_ops *ops;
++	bool served = false;
++
++	if (!ab->dev->of_node)
++		return false;
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops)
++		served = ops->serves(ath11k_nss_priv, ab->dev->of_node);
++	rcu_read_unlock();
++	return served;
++}
++
++/*
++ * The device's slot: the one it already has (a re-probe), else the lowest free one (slots freed
++ * at teardown are reused); -1 if all four are taken. Locked: the AHB and PCI devices can probe
++ * concurrently.
++ */
++static int ath11k_nss_slot_get(struct ath11k_base *ab)
++{
++	bool served = ath11k_nss_served(ab);
++	int i, free = -1;
++
++	spin_lock(&ath11k_nss_slot_lock);
++	for (i = 0; i < 4; i++) {
++		if (ath11k_nss_slot_ab[i] == ab) {	/* already assigned: reuse it */
++			WRITE_ONCE(ab->nss_slot1, i + 1);
++			spin_unlock(&ath11k_nss_slot_lock);
++			return i;
++		}
++		if (free < 0 && !ath11k_nss_slot_ab[i])
++			free = i;
++	}
++	if (free >= 0) {
++		WRITE_ONCE(ath11k_nss_slot_ab[free], ab);
++		WRITE_ONCE(ab->nss_slot1, free + 1);	/* slot_of's hint */
++		if (served)
++			WRITE_ONCE(ath11k_nss_served_mask, ath11k_nss_served_mask | BIT(free));
++		else
++			WRITE_ONCE(ath11k_nss_served_mask, ath11k_nss_served_mask & ~BIT(free));
++		if (!READ_ONCE(ath11k_nss_offload))	/* a device new under a grant stays native */
++			WRITE_ONCE(ath11k_nss_dev_mask, ath11k_nss_served_mask);
++	}
++	spin_unlock(&ath11k_nss_slot_lock);
++	if (free >= 0)
++		pr_info("ath11k: %s takes NSS handoff slot %d (%s)\n", dev_name(ab->dev), free,
++			served ? "served by the offload" : "not served: native");
++	return free;
++}
++
++static void ath11k_nss_device_down(int slot)
++{
++	const struct ath11k_nss_ops *ops;
++
++	mutex_lock(&ath11k_nss_ops_lock);
++	ops = rcu_dereference_protected(ath11k_nss_ops, lockdep_is_held(&ath11k_nss_ops_lock));
++	if (ops)
++		ops->device_down(ath11k_nss_priv, slot);
++	mutex_unlock(&ath11k_nss_ops_lock);
++}
++
++static void ath11k_nss_dlr_forget(struct ath11k_base *ab);	/* the downlink relay, below */
++
++/* The device is going away (teardown, module unload): free its slot. */
++void ath11k_dp_nss_relay_free(struct ath11k_base *ab)
++{
++	int idx = ath11k_nss_slot_of(ab);
++
++	if (idx < 0)
++		return;
++	/*
++	 * Retire the slot, then let the provider stop touching it: its device_down returns with
++	 * nothing of its own still running on the slot.
++	 */
++	ath11k_nss_dlr_forget(ab);		/* no downlink relay write reaches it either */
++	WRITE_ONCE(ath11k_nss_slot_ab[idx], NULL);	/* the provider and the NAPIs skip it */
++	WRITE_ONCE(ab->nss_slot1, 0);		/* and slot_of's hint goes with it */
++	ath11k_nss_spares_seeded[idx] = false;	/* its spares go with the ring's idr */
++	/* the provider drops what it published for the slot (it is reusable via slot_get) */
++	ath11k_nss_device_down(idx);
++}
++
++/*
++ * A ring pointer's physical address: its shadow lives at a fixed offset inside a coherent
++ * block (rdp/wrp) or the register window (mem/mem_phys), so it is base_pa + (addr - base_va).
++ */
++static u32 ath11k_nss_shadow_pa(u32 base_pa, const void *base_va, const volatile void *addr)
++{
++	return base_pa + ((unsigned long)addr - (unsigned long)base_va);
++}
++
++static void ath11k_nss_ring_of(struct ath11k_base *ab, int ring_id, struct ath11k_nss_ring *r)
++{
++	struct hal_srng *s = &ab->hal.srng_list[ring_id];
++
++	r->base = (u32)s->ring_base_paddr;
++	r->nent = s->num_entries;
++	r->esize = s->entry_size;
++	r->ring_id = s->ring_id;
++}
++
++/*
++ * A device's rings by its handoff slot. The pointer addresses follow the ring type: a REO
++ * destination and a WBM completion ring are produced by the hardware into the rdp shadow, a
++ * refill ring is an LMAC ring with both shadows in DDR, a TCL ring's head is a register.
++ */
++int ath11k_nss_rings_get(int slot, struct ath11k_nss_rings *r)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct ath11k_dp *dp;
++	int i;
++
++	if (!ab)
++		return -ENODEV;
++	dp = &ab->dp;
++	memset(r, 0, sizeof(*r));
++	r->of_node = ab->dev->of_node;
++	r->mem_phys = (u32)ab->mem_phys;
++	r->n_reo = DP_REO_DST_RING_MAX;
++	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
++		struct hal_srng *s = &ab->hal.srng_list[dp->reo_dst_ring[i].ring_id];
++
++		ath11k_nss_ring_of(ab, dp->reo_dst_ring[i].ring_id, &r->reo[i]);
++		r->reo[i].hp_pa = ath11k_nss_shadow_pa((u32)ab->hal.rdp.paddr, ab->hal.rdp.vaddr,
++						       s->u.dst_ring.hp_addr);
++		/* the tail is a register: the engine may write it itself */
++		r->reo[i].tp_pa = ath11k_nss_shadow_pa((u32)ab->mem_phys, ab->mem,
++						       s->u.dst_ring.tp_addr);
++	}
++	for (i = 0; i < ab->num_radios && i < 2; i++) {
++		struct ath11k *ar = ab->pdevs[i].ar;
++		struct hal_srng *s;
++
++		if (!ar)
++			continue;
++		s = &ab->hal.srng_list[ar->dp.rx_refill_buf_ring.refill_buf_ring.ring_id];
++		if (!s->initialized)
++			continue;
++		ath11k_nss_ring_of(ab, s->ring_id, &r->refill[i]);
++		r->refill[i].hp_pa = ath11k_nss_shadow_pa((u32)ab->hal.wrp.paddr, ab->hal.wrp.vaddr,
++							  s->u.src_ring.hp_addr);
++		r->refill[i].tp_pa = ath11k_nss_shadow_pa((u32)ab->hal.rdp.paddr, ab->hal.rdp.vaddr,
++							  s->u.src_ring.tp_addr);
++		r->refill[i].rbm = ab->hw_params.hal_params->rx_buf_rbm;
++		r->refill[i].hp = s->u.src_ring.hp;
++		r->n_refill = i + 1;
++	}
++	r->n_tcl = DP_TCL_NUM_RING_MAX;
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++) {
++		struct hal_srng *t = &ab->hal.srng_list[dp->tx_ring[i].tcl_data_ring.ring_id];
++		struct hal_srng *w = &ab->hal.srng_list[dp->tx_ring[i].tcl_comp_ring.ring_id];
++
++		ath11k_nss_ring_of(ab, t->ring_id, &r->tcl[i]);
++		r->tcl[i].hp_pa = ath11k_nss_shadow_pa((u32)ab->mem_phys, ab->mem,
++						       t->u.src_ring.hp_addr);
++		r->tcl[i].tp_pa = ath11k_nss_shadow_pa((u32)ab->hal.rdp.paddr, ab->hal.rdp.vaddr,
++						       t->u.src_ring.tp_addr);
++		r->tcl[i].rbm = ab->hw_params.hal_params->tcl2wbm_rbm_map[i].rbm_id;
++		ath11k_nss_ring_of(ab, w->ring_id, &r->wbm[i]);
++		r->wbm[i].hp_pa = ath11k_nss_shadow_pa((u32)ab->hal.rdp.paddr, ab->hal.rdp.vaddr,
++						       w->u.dst_ring.hp_addr);
++		r->wbm[i].tp_pa = ath11k_nss_shadow_pa((u32)ab->mem_phys, ab->mem,
++						       w->u.dst_ring.tp_addr);
++	}
++	r->rx_desc_sz = ab->hw_params.hal_desc_sz;
++	r->max_buf_id = ATH11K_NSS_BUF_ID_END - 1;	/* the largest id any refill idr_alloc hands out */
++	r->msdulen_mask = RX_MSDU_START_INFO1_MSDU_LENGTH;
++	r->decap_mask = RX_MSDU_START_INFO2_DECAP_FORMAT;
++	r->l3pad_mask = RX_MSDU_END_INFO2_L3_HDR_PADDING;
++	if (ab->hw_rev == ATH11K_HW_QCN9074_HW10) {
++		r->msdulen_off = offsetof(struct hal_rx_desc_qcn9074, msdu_start.info1);
++		r->decap_off = offsetof(struct hal_rx_desc_qcn9074, msdu_start.info2);
++		r->l3pad_off = offsetof(struct hal_rx_desc_qcn9074, msdu_end.info2);
++	} else {
++		r->msdulen_off = offsetof(struct hal_rx_desc_ipq8074, msdu_start.info1);
++		r->decap_off = offsetof(struct hal_rx_desc_ipq8074, msdu_start.info2);
++		r->l3pad_off = offsetof(struct hal_rx_desc_ipq8074, msdu_end.info2);
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_rings_get);
++
++bool ath11k_nss_slot_offloaded(int slot)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++
++	return ab && ath11k_nss_dev_offloaded(ab);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_slot_offloaded);
++
++/*
++ * Is the device in this slot running: registered, its firmware up (not between a crash and the
++ * firmware's next ready) and not failed? Its published tables say nothing about that -- a device
++ * whose recovery failed keeps its handoff and its APs' vdevs.
++ */
++bool ath11k_nss_slot_alive(int slot)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++
++	return ab && test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) &&
++	       !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
++	       !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_slot_alive);
++
++/* ---- what the provider is told about the devices: their vdevs and peers ---- */
++
++static void ath11k_nss_vdev_info(struct ath11k *ar, struct ath11k_vif *arvif,
++				 struct ath11k_nss_vdev *v)
++{
++	struct wireless_dev *wdev = ieee80211_vif_to_wdev(arvif->vif);
++
++	v->vdev_id = arvif->vdev_id;
++	v->tcl_metadata = arvif->tcl_metadata;
++	v->search_type = arvif->search_type;
++	v->addr_search_flags = arvif->hal_addr_search_flags;
++	v->ast_hash = arvif->ast_hash;
++	v->ast_idx = arvif->ast_idx;
++	v->lmac_id = ar->lmac_id;
++	v->pdev_idx = ar->pdev_idx;
++	v->vdev_type = arvif->vdev_type;
++	v->encap_type = HAL_TCL_ENCAP_TYPE_ETHERNET;
++	v->ifindex = (wdev && wdev->netdev) ? wdev->netdev->ifindex : 0;
++}
++
++/* a vdev's TX context is set (ath11k_dp_vdev_tx_attach): tell the provider */
++void ath11k_dp_nss_publish_vdev(struct ath11k *ar, struct ath11k_vif *arvif)
++{
++	const struct ath11k_nss_ops *ops;
++	struct ath11k_nss_vdev v;
++	int slot = ath11k_nss_slot_of(ar->ab);
++
++	if (slot < 0)
++		return;
++	ath11k_nss_vdev_info(ar, arvif, &v);
++	mutex_lock(&ath11k_nss_ops_lock);
++	ops = rcu_dereference_protected(ath11k_nss_ops, lockdep_is_held(&ath11k_nss_ops_lock));
++	if (ops)
++		ops->vdev_up(ath11k_nss_priv, slot, &v);
++	mutex_unlock(&ath11k_nss_ops_lock);
++}
++
++/* the vdev is being deleted (ath11k_mac_vdev_delete): its TX context is no longer valid */
++void ath11k_dp_nss_unpublish_vdev(struct ath11k *ar, struct ath11k_vif *arvif)
++{
++	const struct ath11k_nss_ops *ops;
++	int slot = ath11k_nss_slot_of(ar->ab);
++
++	if (slot < 0)
++		return;
++	mutex_lock(&ath11k_nss_ops_lock);
++	ops = rcu_dereference_protected(ath11k_nss_ops, lockdep_is_held(&ath11k_nss_ops_lock));
++	if (ops)
++		ops->vdev_down(ath11k_nss_priv, slot, arvif->vdev_id);
++	mutex_unlock(&ath11k_nss_ops_lock);
++}
++
++/*
++ * The device's peer list changed (or a peer's pdev became known): hand the provider the whole
++ * list. Caller holds ab->base_lock.
++ */
++void ath11k_dp_nss_publish_peers(struct ath11k_base *ab)
++{
++	const struct ath11k_nss_ops *ops;
++	struct ath11k_peer *peer;
++	int slot = ath11k_nss_slot_of(ab);
++
++	if (slot < 0)
++		return;
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops) {
++		ops->peers_begin(ath11k_nss_priv, slot);
++		list_for_each_entry(peer, &ab->peers, list)
++			ops->peer(ath11k_nss_priv, slot, peer->addr, peer->vdev_id, peer->pdev_idx);
++		ops->peers_end(ath11k_nss_priv, slot);
++	}
++	rcu_read_unlock();
++}
++
++/*
++ * Registration replays every device's current vdevs and peers. The replay runs without the
++ * ops mutex: publish_vdev takes it under a radio's conf_mutex, so holding it across the
++ * conf_mutex here would invert that order. A vdev or peer change racing the replay reaches the
++ * provider twice, which its writers take as an update in place.
++ */
++int ath11k_nss_register(const struct ath11k_nss_ops *ops, void *priv)
++{
++	int slot, i;
++
++	mutex_lock(&ath11k_nss_ops_lock);
++	if (rcu_access_pointer(ath11k_nss_ops)) {
++		mutex_unlock(&ath11k_nss_ops_lock);
++		return -EBUSY;
++	}
++	ath11k_nss_priv = priv;
++	rcu_assign_pointer(ath11k_nss_ops, ops);
++	mutex_unlock(&ath11k_nss_ops_lock);
++	for (slot = 0; slot < 4; slot++) {
++		struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++		bool served;
++
++		if (!ab)
++			continue;
++		served = ab->dev->of_node && ops->serves(priv, ab->dev->of_node);
++		spin_lock(&ath11k_nss_slot_lock);
++		if (served)
++			WRITE_ONCE(ath11k_nss_served_mask, ath11k_nss_served_mask | BIT(slot));
++		else
++			WRITE_ONCE(ath11k_nss_served_mask, ath11k_nss_served_mask & ~BIT(slot));
++		if (!READ_ONCE(ath11k_nss_offload))
++			WRITE_ONCE(ath11k_nss_dev_mask, ath11k_nss_served_mask);
++		spin_unlock(&ath11k_nss_slot_lock);
++		pr_info("ath11k: %s in slot %d is %s\n", dev_name(ab->dev), slot,
++			served ? "served by the offload" : "not served: native");
++		for (i = 0; i < ab->num_radios; i++) {
++			struct ath11k *ar = ab->pdevs[i].ar;
++			struct ath11k_vif *arvif;
++			struct ath11k_nss_vdev v;
++
++			if (!ar)
++				continue;
++			mutex_lock(&ar->conf_mutex);
++			list_for_each_entry(arvif, &ar->arvifs, list) {
++				ath11k_nss_vdev_info(ar, arvif, &v);
++				ops->vdev_up(priv, slot, &v);
++			}
++			mutex_unlock(&ar->conf_mutex);
++		}
++		spin_lock_bh(&ab->base_lock);
++		ath11k_dp_nss_publish_peers(ab);
++		spin_unlock_bh(&ab->base_lock);
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_register);
++
++void ath11k_nss_unregister(void)
++{
++	mutex_lock(&ath11k_nss_ops_lock);
++	RCU_INIT_POINTER(ath11k_nss_ops, NULL);
++	mutex_unlock(&ath11k_nss_ops_lock);
++	synchronize_rcu();	/* no op call is still running */
++	ath11k_nss_priv = NULL;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_unregister);
++
++/* reo_setup hook: the device's slot (a re-probe keeps its own); its peers so far to the provider */
++void ath11k_nss_reo_setup(struct ath11k_base *ab)
++{
++	if (ath11k_nss_slot_get(ab) < 0)
++		return;
++	spin_lock_bh(&ab->base_lock);
++	ath11k_dp_nss_publish_peers(ab);
++	spin_unlock_bh(&ab->base_lock);
++}
++
++/* ---- the TCL rings the engine transmits on ---- */
++
++/*
++ * The TCL ring reservation latch. Reserving the last TCL data ring(s) for the engine changes
++ * what the host does -- its producer loses rings and the completion handler stops servicing
++ * them -- so it is taken only when the offload is about to be used: before the provider stages
++ * a lane (ath11k_nss_tx_reserve_for_stage). One-way: clearing it would let ath11k pick a ring
++ * the engine is still injecting into (two producers on one ring).
++ */
++static bool ath11k_nss_tx_reserve;
++static unsigned long ath11k_nss_tx_reserve_at;	/* jiffies at the latch */
++#define ATH11K_NSS_TX_DRAIN_MS	500		/* minimum settle before the idrs are checked */
++#define ATH11K_NSS_TX_DRAIN_MAX_MS 30000	/* backstop if a completion never arrives */
++
++static void ath11k_nss_tx_reserve_latch(void)
++{
++	if (READ_ONCE(ath11k_nss_tx_reserve))
++		return;
++	ath11k_nss_tx_reserve_at = jiffies;
++	/* the drain deadline must be visible to every reader that observes the latch */
++	smp_wmb();
++	WRITE_ONCE(ath11k_nss_tx_reserve, true);
++	pr_info("NSSoff TCL-ring reservation LATCHED (host producer drops the NSS rings; servicing follows in %u ms)\n",
++		ATH11K_NSS_TX_DRAIN_MS);
++}
++
++/*
++ * The first TCL data ring reserved for the engine: the AHB device (two radios, two downlink
++ * lanes) reserves the last two of its three, a PCIe device one. ath11k_dp_service_srng and the
++ * drain test below key off the same rings.
++ */
++int ath11k_nss_tx_rsvd_first(struct ath11k_base *ab)
++{
++	if (ab->hw_params.hal_params->num_tx_rings <= 1)
++		return ab->hw_params.hal_params->num_tx_rings;	/* nothing reserved */
++	/*
++	 * The latch is global; the reservation is per device. A device the engine does not drive
++	 * keeps every ring serviced, or its last completion ring would stop being reaped while
++	 * the radio transmits.
++	 */
++	if (!ath11k_nss_dev_offloaded(ab))
++		return ab->hw_params.hal_params->num_tx_rings;	/* not an offloaded device */
++	/* the same count ath11k_nss_tx_host_rings drops from the producer */
++	return ab->hw_params.hal_params->num_tx_rings -
++	       ((ab->hif.bus == ATH11K_BUS_AHB &&
++		 ab->hw_params.hal_params->num_tx_rings > 2) ? 2 : 1);
++}
++
++/*
++ * The reserved rings are the engine's only once the host's in-flight frames on them have
++ * completed: until then ath11k keeps reaping their completions (it has already stopped
++ * producing into them). The settle time is a minimum, not the proof -- a station in power save
++ * holds frames for seconds, and a completion never reaped leaks its idr entry, mapping and
++ * skb, and leaves num_tx_pending non-zero so every later flush times out. So the reserved
++ * rings' txbuf idrs must also be empty: exact, since the host no longer produces into them and
++ * the count only falls. A backstop covers a completion that never arrives, and says so.
++ *
++ * The verdict is final until the release (the host never produces into the rings again), so
++ * it is latched per device: every DP NAPI poll asks, and the idr walk runs only until the first
++ * yes.
++ */
++bool ath11k_nss_tx_drained_dev(struct ath11k_base *ab)
++{
++	int i, first;
++
++	if (ab && READ_ONCE(ab->nss_tx_drained))
++		return true;
++	if (!READ_ONCE(ath11k_nss_tx_reserve))
++		return false;
++	smp_rmb();	/* pairs with the latch's smp_wmb(): the deadline is set */
++	if (!time_after(jiffies,
++			ath11k_nss_tx_reserve_at +
++			msecs_to_jiffies(ATH11K_NSS_TX_DRAIN_MS)))
++		return false;
++	if (!ab)
++		return true;
++	first = ath11k_nss_tx_rsvd_first(ab);
++	for (i = first; i < ab->hw_params.hal_params->num_tx_rings; i++) {
++		spin_lock_bh(&ab->dp.tx_ring[i].tx_idr_lock);
++		if (!idr_is_empty(&ab->dp.tx_ring[i].txbuf_idr)) {
++			spin_unlock_bh(&ab->dp.tx_ring[i].tx_idr_lock);
++			if (time_after(jiffies,
++				       ath11k_nss_tx_reserve_at +
++				       msecs_to_jiffies(ATH11K_NSS_TX_DRAIN_MAX_MS))) {
++				static unsigned long _mt;
++
++				if (printk_timed_ratelimit(&_mt, 60000))
++					ath11k_warn(ab, "NSS TCL ring %d still has in-flight TX %u ms after the reservation latch -- handing it to the fw anyway; those completions will leak\n",
++						    i, ATH11K_NSS_TX_DRAIN_MAX_MS);
++				WRITE_ONCE(ab->nss_tx_drained, true);
++				return true;
++			}
++			return false;
++		}
++		spin_unlock_bh(&ab->dp.tx_ring[i].tx_idr_lock);
++	}
++	WRITE_ONCE(ab->nss_tx_drained, true);
++	return true;
++}
++
++/* every registered device's reserved rings have drained */
++bool ath11k_nss_tx_drained(void)
++{
++	int s;
++
++	if (!READ_ONCE(ath11k_nss_tx_reserve))
++		return false;
++	for (s = 0; s < 4; s++) {
++		struct ath11k_base *ab = ath11k_nss_slot_ab[s];
++
++		if (ab && !ath11k_nss_tx_drained_dev(ab))
++			return false;
++	}
++	return ath11k_nss_tx_drained_dev(NULL);
++}
++
++/*
++ * The provider reserves before it stages: it seeds a lane with the reserved TCL ring's live
++ * head, and a frame the host queued after that seed would complete into the lane's completion
++ * ring as a host cookie the engine refuses, so its skb would never complete. Latching here
++ * makes the seed final: true once the 500 ms minimum has passed and the host's in-flight frames
++ * on the reserved rings have completed. Idempotent; the caller polls it.
++ */
++bool ath11k_nss_tx_reserve_for_stage(void)
++{
++	ath11k_nss_tx_reserve_latch();
++	return ath11k_nss_tx_drained();
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_tx_reserve_for_stage);
++
++/*
++ * The TCL data rings the host producer may use: once the reservation is latched, an offloaded
++ * device loses the ones the engine injects into (the AHB device two, a PCIe device one), so
++ * ath11k never races the engine's head. The same count ath11k_nss_tx_rsvd_first skips.
++ */
++u8 ath11k_nss_tx_host_rings(struct ath11k_base *ab, u8 rings)
++{
++	if (READ_ONCE(ath11k_nss_tx_reserve) && rings > 1 &&
++	    ath11k_nss_dev_offloaded(ab))
++		rings -= (ab->hif.bus == ATH11K_BUS_AHB && rings > 2) ? 2 : 1;
++	return rings;
++}
++
++/*
++ * A completion for a descriptor the engine injected (ATH11K_NSS_TX_COOKIE_MARK): its cookie is
++ * the engine's handle, not a host desc_id, so it is counted and never looked up.
++ */
++void ath11k_nss_tx_compl_skip(struct ath11k_base *ab)
++{
++	atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_TX_COMPL_SKIPPED]);
++}
++
++/*
++ * ---- the downlink relay (the provider's lanes) ----
++ * A downlink lane transmits on one of a device's reserved TCL rings and frees its frames from
++ * that ring's WBM completion ring. Both are this driver's registers, and two of them the
++ * firmware cannot write: a PCIe device's TCL head (an NSS-initiated PCIe write hung a worker)
++ * and any device's WBM tail (outside the NSS window). The firmware publishes the values into
++ * words the provider names per lane, and this thread writes them:
++ *  - a WBM tail every poll, changed or not: a tail pointer wraps, and a lane can drain a full
++ *    lap between two polls; suppressing an unchanged write then never tells the WCSS the ring
++ *    drained, and it stops producing completions;
++ *  - a PCIe lane's TCL head when it moved, and every ATH11K_NSS_DLR_TCL_FORCE-th poll (a head
++ *    cannot come back to a value without a write in between: the firmware keeps it within a
++ *    ring of the tail).
++ * A value off the ring or off an entry is skipped and counted, never written. A PCIe lane is
++ * polled every ~1 ms (a 512-entry TCL ring rung every 5 ms caps it near 100 kpps), a SoC lane
++ * every ATH11K_NSS_DLR_SOC_DIV-th poll (its WCSS register port slips beacon timing under
++ * writes). A device leaving (ath11k_nss_dlr_forget, from its teardown) is dropped under the
++ * lock, so no poll writes its registers after that returns.
++ */
++#define ATH11K_NSS_DLR_LANES		4
++#define ATH11K_NSS_DLR_SOC_DIV		5u
++#define ATH11K_NSS_DLR_TCL_FORCE	8u
++
++struct ath11k_nss_dlr_lane {
++	struct ath11k_base *ab;		/* NULL: not relayed, or its device went away */
++	struct hal_srng *tcl, *wbm;
++	void __iomem *wbm_word, *tcl_word;	/* where the firmware publishes the tails */
++	bool pci;
++	u32 last_tp, last_hp;
++	struct ath11k_nss_dl_relay_stats st;
++};
++
++static struct ath11k_nss_dlr_lane ath11k_nss_dlr[ATH11K_NSS_DLR_LANES];
++static struct task_struct *ath11k_nss_dlr_task;
++/* the lanes and their registers: the poll thread and the engine's doorbell (hard irq) share them */
++static DEFINE_SPINLOCK(ath11k_nss_dlr_lock);
++/* the engine's doorbell kicks the relay: the poll backs off to the SoC lanes' cadence */
++static bool ath11k_nss_dlr_irq;
++
++/*
++ * A non-LMAC ring's pointer register, as the offset ath11k_hif_{read,write}32 take (the same
++ * arithmetic as ath11k_hal_srng_access_end).
++ */
++static u32 ath11k_nss_srng_off(struct ath11k_base *ab, u32 *addr)
++{
++	return (unsigned long)addr - (unsigned long)ab->mem;
++}
++
++/*
++ * A ring pointer read back from a register or a shadow another agent wrote, before it becomes
++ * a cached cursor: on the ring and on an entry (the cursor walkers wrap on ring_size exactly).
++ */
++static bool ath11k_nss_cursor_ok(const struct hal_srng *srng, u32 v)
++{
++	return srng->entry_size && v < srng->ring_size && !(v % srng->entry_size);
++}
++
++/*
++ * May the device's registers be touched? Not while ath11k recovers it from a firmware crash
++ * (CRASH_FLUSH, from the QMI server exit until the restart is done): an IPQ8074's WCSS is powered
++ * down by then, and a register access to it is an asynchronous SError. The rings' software
++ * cursors are still the truth to keep.
++ */
++static bool ath11k_nss_regs_live(struct ath11k_base *ab)
++{
++	return !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++}
++
++/* one lane's relay: the WBM tail, and a PCIe lane's TCL head. Under ath11k_nss_dlr_lock. */
++static void ath11k_nss_dlr_lane(struct ath11k_nss_dlr_lane *l, bool force_tcl)
++{
++	u32 v = readl(l->wbm_word);
++
++	if (v == 0xffffffffu) {
++		/* the lane has not published yet */
++	} else if (v >= l->wbm->ring_size || v % l->wbm->entry_size) {
++		l->st.wbm_bad++;
++	} else {
++		if (v == l->last_tp)
++			l->st.wbm_same++;
++		l->last_tp = v;
++		ath11k_hif_write32(l->ab, ath11k_nss_srng_off(l->ab, l->wbm->u.dst_ring.tp_addr), v);
++		l->st.wbm_writes++;
++	}
++	if (!l->pci)
++		return;		/* a SoC lane rings its WCSS TCL head itself */
++	v = readl(l->tcl_word);
++	if (v == 0xffffffffu)
++		return;
++	if (v >= l->tcl->ring_size || v % l->tcl->entry_size) {
++		l->st.tcl_bad++;
++		return;
++	}
++	if (v == l->last_hp && !force_tcl) {
++		l->st.tcl_same++;
++		return;
++	}
++	l->last_hp = v;
++	ath11k_hif_write32(l->ab, ath11k_nss_srng_off(l->ab, l->tcl->u.src_ring.hp_addr), v);
++	l->st.tcl_writes++;
++}
++
++/*
++ * The engine's doorbell (hard interrupt): a PCIe lane published a new head or tail. Relay every
++ * PCIe lane now; the poll thread keeps the SoC lanes and backstops this.
++ */
++void ath11k_nss_dl_relay_kick(void)
++{
++	unsigned long flags;
++	int li;
++
++	spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
++	for (li = 0; li < ATH11K_NSS_DLR_LANES; li++) {
++		struct ath11k_nss_dlr_lane *l = &ath11k_nss_dlr[li];
++
++		if (!l->ab || !l->pci)
++			continue;
++		l->st.irq_kicks++;
++		ath11k_nss_dlr_lane(l, false);
++	}
++	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_dl_relay_kick);
++
++void ath11k_nss_dl_relay_irq(bool on)
++{
++	WRITE_ONCE(ath11k_nss_dlr_irq, on);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_dl_relay_irq);
++
++static int ath11k_nss_dlr_fn(void *unused)
++{
++	unsigned int tick = 0;
++
++	while (!kthread_should_stop()) {
++		bool fast = false, soc_due, irq = READ_ONCE(ath11k_nss_dlr_irq);
++		unsigned long flags;
++		int li;
++
++		tick++;
++		spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
++		for (li = 0; li < ATH11K_NSS_DLR_LANES; li++)
++			fast |= ath11k_nss_dlr[li].ab && ath11k_nss_dlr[li].pci && !irq;
++		soc_due = !fast || !(tick % ATH11K_NSS_DLR_SOC_DIV);
++		for (li = 0; li < ATH11K_NSS_DLR_LANES; li++) {
++			struct ath11k_nss_dlr_lane *l = &ath11k_nss_dlr[li];
++
++			if (!l->ab || (!l->pci && !soc_due))
++				continue;
++			ath11k_nss_dlr_lane(l, !(tick % ATH11K_NSS_DLR_TCL_FORCE));
++		}
++		spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
++		/* a PCIe lane polls at ~1 ms unless the engine's doorbell relays it (then this is
++		 * the backstop at the SoC cadence); the SoC lanes' WBM tails at ~5 ms
++		 */
++		if (fast)
++			usleep_range(900, 1100);
++		else
++			usleep_range(4000, 6000);
++	}
++	return 0;
++}
++
++/*
++ * The provider's lanes, in lane order: the device's handoff slot and the TCL data ring the lane
++ * transmits on. Starts the relay (once; a later call re-binds the lanes).
++ */
++int ath11k_nss_dl_relay_start(const struct ath11k_nss_dl_lane *lanes, int n)
++{
++	struct task_struct *t;
++	cpumask_var_t away;
++	unsigned long flags;
++	int li;
++
++	if (n < 0 || n > ATH11K_NSS_DLR_LANES)
++		return -EINVAL;
++	spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
++	for (li = 0; li < ATH11K_NSS_DLR_LANES; li++) {
++		struct ath11k_nss_dlr_lane *l = &ath11k_nss_dlr[li];
++		struct ath11k_base *ab = NULL;
++		u8 ring;
++
++		memset(l, 0, sizeof(*l));
++		l->last_tp = 0xffffffffu;
++		l->last_hp = 0xffffffffu;
++		if (li >= n || lanes[li].slot < 0 || lanes[li].slot >= 4)
++			continue;
++		ring = lanes[li].tcl_ring;
++		ab = ath11k_nss_slot_dev(lanes[li].slot);
++		if (!ab || ring >= ab->hw_params.hal_params->num_tx_rings) {
++			pr_warn("NSSoff dl-relay: lane %d: no device in slot %d or no TCL ring %u -- not relayed\n",
++				li, lanes[li].slot, ring);
++			continue;
++		}
++		l->tcl = &ab->hal.srng_list[ab->dp.tx_ring[ring].tcl_data_ring.ring_id];
++		l->wbm = &ab->hal.srng_list[ab->dp.tx_ring[ring].tcl_comp_ring.ring_id];
++		if (!l->tcl->initialized || !l->wbm->initialized ||
++		    !l->tcl->entry_size || !l->wbm->entry_size)
++			continue;
++		if (!lanes[li].wbm_tp_word || !lanes[li].tcl_hp_word)
++			continue;
++		l->wbm_word = lanes[li].wbm_tp_word;
++		l->tcl_word = lanes[li].tcl_hp_word;
++		l->pci = ab->hif.bus == ATH11K_BUS_PCI;
++		l->ab = ab;
++		pr_info("NSSoff dl-relay: lane %d -> %s TCL ring %u (%s)\n", li, dev_name(ab->dev),
++			ring, l->pci ? "TCL head + WBM tail, ~1 ms or the engine's doorbell" :
++			"WBM tail, ~5 ms");
++	}
++	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
++	if (ath11k_nss_dlr_task)
++		return 0;
++	t = kthread_create(ath11k_nss_dlr_fn, NULL, "ath11k_nss_dlr");
++	if (IS_ERR(t))
++		return PTR_ERR(t);
++	/*
++	 * Off cpu0, where the PCIe device's DP softirq runs: a poll there slipped by several ms
++	 * under load. A mask, not a bind, so the scheduler can still fall back.
++	 */
++	if (num_online_cpus() > 1 && zalloc_cpumask_var(&away, GFP_KERNEL)) {
++		cpumask_copy(away, cpu_online_mask);
++		cpumask_clear_cpu(0, away);
++		if (!cpumask_empty(away))
++			set_cpus_allowed_ptr(t, away);
++		free_cpumask_var(away);
++	}
++	ath11k_nss_dlr_task = t;
++	wake_up_process(t);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_dl_relay_start);
++
++void ath11k_nss_dl_relay_stop(void)
++{
++	unsigned long flags;
++	int li;
++
++	if (ath11k_nss_dlr_task) {
++		kthread_stop(ath11k_nss_dlr_task);
++		ath11k_nss_dlr_task = NULL;
++	}
++	spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
++	for (li = 0; li < ATH11K_NSS_DLR_LANES; li++)
++		ath11k_nss_dlr[li].ab = NULL;
++	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_dl_relay_stop);
++
++int ath11k_nss_dl_relay_stats(int lane, struct ath11k_nss_dl_relay_stats *st)
++{
++	unsigned long flags;
++
++	if (lane < 0 || lane >= ATH11K_NSS_DLR_LANES)
++		return -EINVAL;
++	spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
++	*st = ath11k_nss_dlr[lane].st;
++	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_dl_relay_stats);
++
++/* A lane's TCL head as the hardware has it (word units): what staging seeds the firmware with. */
++int ath11k_nss_tcl_hp(int slot, u8 ring, u32 *hp)
++{
++	struct ath11k_base *ab;
++	struct hal_srng *srng;
++
++	ab = ath11k_nss_slot_dev(slot);
++	if (!ab || ring >= ab->hw_params.hal_params->num_tx_rings)
++		return -ENODEV;
++	srng = &ab->hal.srng_list[ab->dp.tx_ring[ring].tcl_data_ring.ring_id];
++	if (!srng->initialized)
++		return -ENODEV;
++	*hp = ath11k_hif_read32(ab, ath11k_nss_srng_off(ab, srng->u.src_ring.hp_addr));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_tcl_hp);
++
++/*
++ * The reserved TCL ring's completion ring, cleared for a stage: its entries are the last run's
++ * completions (the reserve never zeroes them), which the engine would drain as fresh ones. The
++ * ring is ath11k's own memory -- coherent DMA memory, or a cached allocation it maps itself --
++ * so the clear is a memset here plus the sync a cached ring needs, never a host-side alias of
++ * the physical address. *stale counts the entries that were not empty. Under the ring's lock,
++ * with ath11k already off the ring (reserved).
++ */
++int ath11k_nss_wbm_reset(int slot, u8 ring, u32 *stale)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct dp_srng *ds;
++	struct hal_srng *srng;
++	u32 i, n = 0, words;
++
++	if (!ab || ring >= ab->hw_params.hal_params->num_tx_rings)
++		return -ENODEV;
++	ds = &ab->dp.tx_ring[ring].tcl_comp_ring;
++	srng = &ab->hal.srng_list[ds->ring_id];
++	if (!ds->vaddr || ds->size <= 0 || !srng->initialized || !srng->entry_size)
++		return -ENODEV;
++	words = (u32)ds->size / 4u;
++	spin_lock_bh(&srng->lock);
++	for (i = 0; i + srng->entry_size <= words; i += srng->entry_size)
++		if (ds->vaddr[i])
++			n++;
++	memset(ds->vaddr, 0, ds->size);
++	if (ds->cached)
++		dma_sync_single_for_device(ab->dev, ds->paddr, ds->size, DMA_BIDIRECTIONAL);
++	spin_unlock_bh(&srng->lock);
++	*stale = n;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_wbm_reset);
++
++/*
++ * The engine is held for good: ath11k takes its reserved TCL rings back. Only the hardware moves
++ * their pointers now, so each ring's cached cursors are resynced from it -- a TCL ring's head is
++ * where the engine (or the relay) last rang it, a completion ring's tail where the relay last wrote
++ * it -- and then the producer and the completion handler use the rings again. The engine's
++ * completions still in a ring carry its cookie mark and are dropped (ath11k_nss_tx_compl_foreign).
++ * Process context; the provider has stopped the downlink relay.
++ */
++void ath11k_nss_tx_release(void)
++{
++	int s, i;
++
++	for (s = 0; s < 4; s++) {
++		struct ath11k_base *ab = ath11k_nss_slot_dev(s);
++
++		if (!ab)
++			continue;
++		for (i = ath11k_nss_tx_rsvd_first(ab); i < ab->hw_params.hal_params->num_tx_rings; i++) {
++			struct hal_srng *t = &ab->hal.srng_list[ab->dp.tx_ring[i].tcl_data_ring.ring_id];
++			struct hal_srng *w = &ab->hal.srng_list[ab->dp.tx_ring[i].tcl_comp_ring.ring_id];
++			u32 v;
++
++			spin_lock_bh(&t->lock);
++			if (t->initialized && t->u.src_ring.hp_addr && ath11k_nss_regs_live(ab)) {
++				t->u.src_ring.cached_tp = READ_ONCE(*t->u.src_ring.tp_addr);
++				t->u.src_ring.last_tp = t->u.src_ring.cached_tp;
++				v = ath11k_hif_read32(ab, ath11k_nss_srng_off(ab, t->u.src_ring.hp_addr));
++				/* a head off the ring is no cursor: the ring is empty at the hardware's tail */
++				if (!ath11k_nss_cursor_ok(t, v)) {
++					ath11k_warn(ab, "NSSoff: TCL ring %d head 0x%x is not a cursor (ring_size 0x%x) -- taken as empty\n",
++						    i, v, t->ring_size);
++					v = t->u.src_ring.cached_tp;
++				}
++				t->u.src_ring.hp = v;
++				t->u.src_ring.reap_hp = v;
++			}
++			spin_unlock_bh(&t->lock);
++			spin_lock_bh(&w->lock);
++			if (w->initialized && w->u.dst_ring.tp_addr && ath11k_nss_regs_live(ab)) {
++				w->u.dst_ring.cached_hp = READ_ONCE(*w->u.dst_ring.hp_addr);
++				w->u.dst_ring.last_hp = w->u.dst_ring.cached_hp;
++				v = ath11k_hif_read32(ab, ath11k_nss_srng_off(ab, w->u.dst_ring.tp_addr));
++				if (!ath11k_nss_cursor_ok(w, v)) {
++					ath11k_warn(ab, "NSSoff: WBM ring %d tail 0x%x is not a cursor (ring_size 0x%x) -- taken as empty\n",
++						    i, v, w->ring_size);
++					v = w->u.dst_ring.cached_hp;
++				}
++				w->u.dst_ring.tp = v;
++			}
++			spin_unlock_bh(&w->lock);
++		}
++		WRITE_ONCE(ab->nss_tx_drained, false);	/* the next reservation drains again */
++	}
++	WRITE_ONCE(ath11k_nss_tx_reserve, false);
++	pr_info("NSSoff: the reserved TCL rings are ath11k's again\n");
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_tx_release);
++
++/* A device is going away: no relay write reaches it from the moment this returns. */
++static void ath11k_nss_dlr_forget(struct ath11k_base *ab)
++{
++	unsigned long flags;
++	int li;
++
++	spin_lock_irqsave(&ath11k_nss_dlr_lock, flags);
++	for (li = 0; li < ATH11K_NSS_DLR_LANES; li++) {
++		if (ath11k_nss_dlr[li].ab != ab)
++			continue;
++		ath11k_nss_dlr[li].ab = NULL;
++		pr_warn("NSSoff dl-relay: lane %d: %s is going away -- relay stopped for it\n",
++			li, dev_name(ab->dev));
++	}
++	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
++}
++
++static const char * const ath11k_nss_stat_names[ATH11K_NSS_STATS] = {
++	[ATH11K_NSS_STAT_TX_COMPL_SKIPPED]	= "tx compl skipped",
++	[ATH11K_NSS_STAT_REAP_QUIESCED]		= "native reap quiesced",
++	[ATH11K_NSS_STAT_REAP_ARMED]		= "native reap armed",
++	[ATH11K_NSS_STAT_HOST_FREE_ARMED]	= "host free while fw owns refill",
++	[ATH11K_NSS_STAT_HO_ADOPTED]		= "handoff adopted",
++	[ATH11K_NSS_STAT_HO_RINGS_HP]		= "handoff rings at hp",
++	[ATH11K_NSS_STAT_HO_TOPUP]		= "handoff topup",
++	[ATH11K_NSS_STAT_RET + ATH11K_NSS_RBR_REO]	= "rbr ret reo",
++	[ATH11K_NSS_STAT_RET + ATH11K_NSS_RBR_WBM]	= "rbr ret wbm",
++	[ATH11K_NSS_STAT_RET + ATH11K_NSS_RBR_RXDMA]	= "rbr ret rxdma",
++	[ATH11K_NSS_STAT_RET + ATH11K_NSS_RBR_SPARE]	= "rbr ret spare",
++	[ATH11K_NSS_STAT_REFUSED + ATH11K_NSS_RBR_REO]	= "rbr refused reo",
++	[ATH11K_NSS_STAT_REFUSED + ATH11K_NSS_RBR_WBM]	= "rbr refused wbm",
++	[ATH11K_NSS_STAT_REFUSED + ATH11K_NSS_RBR_RXDMA] = "rbr refused rxdma",
++	[ATH11K_NSS_STAT_REFUSED + ATH11K_NSS_RBR_SPARE]	= "rbr refused spare",
++	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_REO]	= "rbr stale reo",
++	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_WBM]	= "rbr stale wbm",
++	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_RXDMA]	= "rbr stale rxdma",
++	[ATH11K_NSS_STAT_STALE + ATH11K_NSS_RBR_SPARE]	= "rbr stale spare",
++};
++
++/* the NSS rows of ath11k's debugfs soc_dp_stats */
++int ath11k_nss_debugfs_soc_stats(struct ath11k_base *ab, char *buf, int len, int size)
++{
++	int i;
++
++	for (i = 0; i < ATH11K_NSS_STATS; i++)
++		len += scnprintf(buf + len, size - len, "NSS %s: %d\n", ath11k_nss_stat_names[i],
++				 atomic_read(&ab->nss_stats[i]));
++	return len;
++}
++
++/* ---- who reaps the RX rings: the grant, the relay and the handoff back ---- */
++
++/*
++ * The offload is granted: the REO NAPI asks the provider who reaps (ath11k_nss_rx_poll). Set by
++ * ath11k_nss_grant, cleared by ath11k_nss_reset -- a revoke latches ath11k_nss_dp_teardown.
++ */
++bool ath11k_nss_offload;
++
++/* the provider drains the engine's exception ring from the REO NAPI (set by the grant) */
++static bool ath11k_nss_exc_deliver;
++
++/*
++ * The offload is revoked on every radio until the next arm (a device teardown or the
++ * provider's revoke): the engine keeps the ring addresses it was armed with.
++ */
++static bool ath11k_nss_dp_teardown;
++/* BIT(slot) of the served devices that stopped since the last reset: not grantable */
++static unsigned long ath11k_nss_torn_mask;	/* set_bit: two devices can tear down at once */
++
++/*
++ * The engine is the only producer into the refill rings: it re-posts every buffer it reaps.
++ * The RX-error paths must then hand an errored buffer back to it rather than replenish --
++ * two producers on one ring head tear a descriptor, and the MAC DMAs into an aliased buffer.
++ * Without the offload there is no fast path, whatever the provider reports: an engine flag
++ * left over from an earlier boot would otherwise strand every errored buffer with nobody to
++ * re-post it, until the refill ring drains and the radio stops receiving.
++ */
++bool ath11k_nss_fastpath_active(void)
++{
++	const struct ath11k_nss_ops *ops;
++	bool on;
++
++	if (!ath11k_nss_offload)
++		return false;		/* the host owns the refill ring */
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	on = ops && ops->fastpath(ath11k_nss_priv);
++	rcu_read_unlock();
++	return on;
++}
++
++/*
++ * Does the engine own this device's refill ring right now? Only then may the host stop
++ * producing into it. The same conditions the RX-error paths use to hand a buffer back instead
++ * of freeing it, so the two never disagree about who owns the pool; otherwise the host
++ * replenishes, or the ring drains and the radio stops receiving.
++ */
++bool ath11k_nss_owns_refill(struct ath11k_base *ab)
++{
++	return ath11k_nss_dev_offloaded(ab) && ath11k_nss_fastpath_active();
++}
++
++/*
++ * ---- the ring primitives the provider runs the offload with (by handoff slot) ----
++ * Every ring access takes the ring's lock and checks the ring is set up: on a Q6 firmware crash
++ * ath11k_dp_pdev_reo_cleanup() frees the REO rings (dp->reo_dst_ring[i].ring_id becomes 0)
++ * before the provider hears of it, and srng_list[0] is another ring whose union member is
++ * garbage -- a write through it is a wild register write.
++ */
++
++static struct hal_srng *ath11k_nss_reo_srng(struct ath11k_base *ab, int ring)
++{
++	if (ring < 0 || ring >= DP_REO_DST_RING_MAX)
++		return NULL;
++	return &ab->hal.srng_list[ab->dp.reo_dst_ring[ring].ring_id];
++}
++
++static bool ath11k_nss_reo_live(struct hal_srng *srng)
++{
++	return srng->initialized && srng->u.dst_ring.hp_addr && srng->u.dst_ring.tp_addr;
++}
++
++/*
++ * One REO ring's relay, under its lock: mirror the hardware head into hp_words[ring] (the
++ * reader cannot see the hardware's shadow) and hand the hardware the consumer tail in
++ * tp_words[ring] (the flag bits masked off); tp_words NULL = the engine writes the tail. The head is mirrored even when the tail is not
++ * a valid cursor -- a reader that never sees the head never produces a tail. The tail must be
++ * inside the ring and on an entry (ath11k_hal_srng_dst_get_next_entry wraps on tp ==
++ * ring_size exactly).
++ */
++int ath11k_nss_reo_relay(int slot, int ring, void __iomem *hp_words, void __iomem *tp_words,
++			 u32 tp_flags)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct hal_srng *srng = ab ? ath11k_nss_reo_srng(ab, ring) : NULL;
++	u32 want;
++
++	if (!srng)
++		return -ENODEV;
++	spin_lock_bh(&srng->lock);
++	if (!ath11k_nss_reo_live(srng) || !ath11k_nss_regs_live(ab)) {
++		spin_unlock_bh(&srng->lock);
++		return -ENODEV;
++	}
++	writel(*srng->u.dst_ring.hp_addr, hp_words + ring * 4);
++	if (!tp_words) {
++		/* the engine writes this ring's tail register itself: the head mirror only */
++		spin_unlock_bh(&srng->lock);
++		return 0;
++	}
++	want = readl(tp_words + ring * 4) & ~tp_flags;
++	if (!srng->entry_size || want >= srng->ring_size || (want % srng->entry_size)) {
++		static unsigned long _bt;
++
++		if (printk_timed_ratelimit(&_bt, 5000))
++			ath11k_warn(ab, "NSSoff relay TP r%d = 0x%x is not a valid cursor (ring_size 0x%x, entry_size %u) -- IGNORED\n",
++				    ring, want, srng->ring_size, srng->entry_size);
++		spin_unlock_bh(&srng->lock);
++		return -EINVAL;
++	}
++	srng->u.dst_ring.tp = want;
++	ath11k_hif_write32(ab, (unsigned long)srng->u.dst_ring.tp_addr - (unsigned long)ab->mem,
++			   want);
++	spin_unlock_bh(&srng->lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_reo_relay);
++
++/* host -> firmware handoff: where the native reaper stopped, into tp_words[ring] with flag */
++int ath11k_nss_reo_publish_tp(int slot, int ring, void __iomem *tp_words, u32 flag)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct hal_srng *srng = ab ? ath11k_nss_reo_srng(ab, ring) : NULL;
++	int ret = -ENODEV;
++
++	if (!srng)
++		return -ENODEV;
++	spin_lock_bh(&srng->lock);
++	if (srng->initialized && srng->u.dst_ring.tp_addr) {
++		writel(srng->u.dst_ring.tp | flag, tp_words + ring * 4);
++		ret = 0;
++	}
++	spin_unlock_bh(&srng->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_reo_publish_tp);
++
++int ath11k_nss_refill_tp(int slot, int mac, u32 *tp)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct hal_srng *srng;
++	int ret = -ENODEV;
++
++	if (!ab || mac < 0 || mac >= ab->num_radios || !ab->pdevs[mac].ar)
++		return -ENODEV;
++	srng = &ab->hal.srng_list[ab->pdevs[mac].ar->dp.rx_refill_buf_ring.refill_buf_ring.ring_id];
++	spin_lock_bh(&srng->lock);
++	if (srng->initialized && srng->u.src_ring.tp_addr) {
++		*tp = *srng->u.src_ring.tp_addr;
++		ret = 0;
++	}
++	spin_unlock_bh(&srng->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_refill_tp);
++
++/*
++ * Firmware -> host handoff: move the host's cached cursors to where the hardware and the
++ * firmware are. While the firmware owns the rings it consumes the REO rings and produces into
++ * the refill rings; the host's cached cursors froze at their pre-grant values, and native reap
++ * resuming from them would replay entries the firmware already consumed (freeing live buffers
++ * the firmware has re-posted: the MAC then DMAs into freed memory) and rewind the refill head
++ * over firmware-posted slots. A REO ring resumes at the firmware's consumed tail
++ * (fw_tp_words[ring], flag bits masked) when it is a valid cursor -- every entry between it
++ * and the head is a frame nobody delivered -- else at the head. Spinlocks only.
++ */
++void ath11k_nss_resync(int slot, void __iomem *fw_tp_words, u32 tp_flags,
++		       struct ath11k_nss_resync *res)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	u32 adopted = 0, rings_hp = 0, rings_fw = 0;
++	int i;
++
++	if (!ab || !ath11k_nss_dev_offloaded(ab))
++		return;		/* elsewhere the firmware consumed nothing */
++	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
++		struct hal_srng *srng = ath11k_nss_reo_srng(ab, i);
++
++		spin_lock_bh(&srng->lock);
++		if (!ath11k_nss_reo_live(srng)) {
++			spin_unlock_bh(&srng->lock);
++			continue;
++		}
++		srng->u.dst_ring.cached_hp = *srng->u.dst_ring.hp_addr;
++		srng->u.dst_ring.last_hp = srng->u.dst_ring.cached_hp;
++		srng->u.dst_ring.tp = srng->u.dst_ring.cached_hp;
++		if (fw_tp_words && srng->entry_size) {
++			u32 fwtp = readl(fw_tp_words + i * 4) & ~tp_flags;
++			u32 hp = srng->u.dst_ring.cached_hp;
++
++			if (fwtp < srng->ring_size && !(fwtp % srng->entry_size)) {
++				srng->u.dst_ring.tp = fwtp;
++				adopted += (hp >= fwtp ? hp - fwtp :
++					    srng->ring_size - fwtp + hp) / srng->entry_size;
++				rings_fw++;
++			} else {
++				rings_hp++;
++			}
++		} else {
++			rings_hp++;
++		}
++		/* a non-LMAC ring: the tail is a device register, written through the hif -- not on a
++		 * device ath11k is recovering (the teardown's resync: its WCSS is down) */
++		if (ath11k_nss_regs_live(ab))
++			ath11k_hif_write32(ab, (unsigned long)srng->u.dst_ring.tp_addr -
++					   (unsigned long)ab->mem, srng->u.dst_ring.tp);
++		spin_unlock_bh(&srng->lock);
++	}
++	for (i = 0; i < ab->num_radios; i++) {
++		struct ath11k *ar = ab->pdevs[i].ar;
++		struct hal_srng *srng;
++
++		if (!ar)
++			continue;
++		srng = &ab->hal.srng_list[ar->dp.rx_refill_buf_ring.refill_buf_ring.ring_id];
++		spin_lock_bh(&srng->lock);
++		if (srng->initialized && srng->u.src_ring.hp_addr && srng->u.src_ring.tp_addr) {
++			/* the LMAC ring's DDR shadow the firmware advanced is the live head */
++			u32 hp = READ_ONCE(*srng->u.src_ring.hp_addr);
++
++			srng->u.src_ring.cached_tp = READ_ONCE(*srng->u.src_ring.tp_addr);
++			srng->u.src_ring.last_tp = srng->u.src_ring.cached_tp;
++			/* firmware-written: off the ring it is no cursor, and the hardware reads the
++			 * same word -- the ring is empty at the hardware's tail, shadow included */
++			if (!ath11k_nss_cursor_ok(srng, hp)) {
++				ath11k_warn(ab, "NSSoff: refill ring %d head 0x%x is not a cursor (ring_size 0x%x) -- taken as empty\n",
++					    i, hp, srng->ring_size);
++				hp = srng->u.src_ring.cached_tp;
++				WRITE_ONCE(*srng->u.src_ring.hp_addr, hp);
++			}
++			srng->u.src_ring.hp = hp;
++			srng->u.src_ring.reap_hp = hp;
++		}
++		spin_unlock_bh(&srng->lock);
++	}
++	atomic_add(adopted, &ab->nss_stats[ATH11K_NSS_STAT_HO_ADOPTED]);
++	atomic_add(rings_hp, &ab->nss_stats[ATH11K_NSS_STAT_HO_RINGS_HP]);
++	if (res) {
++		res->rings_fw += rings_fw;
++		res->rings_hp += rings_hp;
++		res->adopted += adopted;
++	}
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_resync);
++
++/*
++ * The provider takes the offload back (its fallback, or a device teardown): latch the revoke
++ * first, so nothing can grant again behind it. It stays revoked until the next arm. False if it
++ * was already revoked.
++ */
++bool ath11k_nss_set_revoked(void)
++{
++	return !xchg(&ath11k_nss_dp_teardown, true);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_set_revoked);
++
++/*
++ * The grant: the provider hands the rings of the served devices it armed the engine for
++ * (g->devices) to the engine, once it has seen the engine alive. A served device left out --
++ * one whose radios have no lane -- stays native. Refused while a revoke is latched (the engine
++ * keeps the ring addresses it was armed with) and where none of those devices is served.
++ * The checks and the state writes are one step under the slot lock, against a device tearing
++ * down meanwhile (ath11k_nss_pdev_teardown): it either sees the grant or refuses it.
++ */
++int ath11k_nss_grant(const struct ath11k_nss_grant *g)
++{
++	unsigned long torn;
++
++	if (!g)
++		return -EINVAL;
++	spin_lock(&ath11k_nss_slot_lock);
++	if (ath11k_nss_dp_teardown) {
++		spin_unlock(&ath11k_nss_slot_lock);
++		pr_warn("NSSoff: the offload was revoked this boot -- refusing the grant (reboot and arm again)\n");
++		return -EBUSY;
++	}
++	if (!(ath11k_nss_served_mask & g->devices)) {
++		spin_unlock(&ath11k_nss_slot_lock);
++		return -ENODEV;
++	}
++	torn = g->devices & ath11k_nss_torn_mask;
++	if (torn) {
++		spin_unlock(&ath11k_nss_slot_lock);
++		pr_warn("NSSoff: device(s) %#lx stopped since the engine was armed -- refusing the grant\n",
++			torn);
++		return -EBUSY;
++	}
++	if (ath11k_nss_offload) {
++		spin_unlock(&ath11k_nss_slot_lock);
++		return -EALREADY;
++	}
++	WRITE_ONCE(ath11k_nss_dev_mask, ath11k_nss_served_mask & g->devices);
++	WRITE_ONCE(ath11k_nss_spare_bufs, g->spare_bufs);
++	WRITE_ONCE(ath11k_nss_spare_mask, g->spare_lpdevs);
++	WRITE_ONCE(ath11k_nss_exc_deliver, true);
++	smp_wmb();	/* the RX poll sees the settings before the gate */
++	WRITE_ONCE(ath11k_nss_offload, true);
++	spin_unlock(&ath11k_nss_slot_lock);
++	pr_info("NSSoff: radios granted to the NSS firmware (devices %#x, spare pool %u x lpdevs %#x)\n",
++		ath11k_nss_dev_mask, g->spare_bufs, g->spare_lpdevs);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_grant);
++
++bool ath11k_nss_revoked(void)
++{
++	return READ_ONCE(ath11k_nss_dp_teardown);
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_revoked);
++
++/*
++ * Called from ath11k_dp_process_rx() while the offload is on: true = the engine owns this ring
++ * and the provider relayed it (the caller returns 0), false = the host reaps it natively.
++ */
++bool ath11k_nss_rx_poll(struct ath11k_base *ab, struct napi_struct *napi, int ring_id)
++{
++	const struct ath11k_nss_ops *ops;
++	int idx = ath11k_nss_slot_of(ab), own = ATH11K_NSS_RX_NATIVE;
++
++	if (idx < 0)
++		return false;
++	/*
++	 * the provider drains the firmware's exception ring, then decides who reaps this ring this
++	 * poll (and relays it if the firmware does); without one the host reaps
++	 */
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops) {
++		if (ath11k_nss_exc_deliver)
++			ops->exc_drain(ath11k_nss_priv, idx, napi);
++		own = ops->rx_owned(ath11k_nss_priv, idx, ring_id);
++	}
++	rcu_read_unlock();
++	if (own == ATH11K_NSS_RX_OWNED)
++		return true;
++	if (own == ATH11K_NSS_RX_NATIVE_ARMED)
++		atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_REAP_ARMED]);
++	else if (own == ATH11K_NSS_RX_NATIVE_QUIESCED)
++		atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_REAP_QUIESCED]);
++	return false;
++}
++
++/*
++ * An offloaded device stops: its firmware crashed (ath11k_core_pre_reconfigure_recovery, whether
++ * the recovery succeeds or not), or it is about to free the rings the engine reaps by address
++ * (the first DP ring free, on module remove and in a recovery). The provider takes the engine
++ * off them before this returns; the device's RX buffers stay ath11k's (its DP free frees them).
++ * A device the engine does not reap has nothing to stop. The revoke is latched first, so
++ * nothing can grant again behind it.
++ */
++void ath11k_nss_pdev_teardown(struct ath11k_base *ab)
++{
++	const struct ath11k_nss_ops *ops;
++	bool held;
++	int slot;
++
++	ath11k_nss_dlr_forget(ab);	/* its rings go: no relay write after this */
++	if (!ath11k_nss_dev_offloaded(ab))
++		return;
++	slot = ath11k_nss_slot_of(ab);
++	/*
++	 * The torn bit (an engine armed with its rings must not be granted them; a recovery
++	 * retries: each stop) and the test of the grant are one step under the slot lock, against
++	 * a grant meanwhile (ath11k_nss_grant): a torn device is never left granted. The engine
++	 * holds the device's rings from the grant, or already from the TCL reservation: the
++	 * provider stages lanes injecting into the reserved rings before it is granted the RX
++	 * side (ath11k_nss_tx_reserve_for_stage), and those rings are about to be freed too.
++	 */
++	spin_lock(&ath11k_nss_slot_lock);
++	held = ath11k_nss_offload ||
++	       (ath11k_nss_tx_reserve &&
++		ath11k_nss_tx_rsvd_first(ab) < ab->hw_params.hal_params->num_tx_rings);
++	/*
++	 * the offload is revoked on every radio until the provider resets it: the engine keeps
++	 * the ring addresses it was armed with, so it cannot be re-granted until a new arm
++	 */
++	if (held) {
++		set_bit(slot, &ath11k_nss_torn_mask);
++		WRITE_ONCE(ath11k_nss_dp_teardown, true);
++	}
++	spin_unlock(&ath11k_nss_slot_lock);
++	if (!held)
++		return;		/* neither granted nor staged: no engine has its rings, and the next arm reads the new ones */
++	mutex_lock(&ath11k_nss_ops_lock);
++	ops = rcu_dereference_protected(ath11k_nss_ops, lockdep_is_held(&ath11k_nss_ops_lock));
++	if (ops)
++		ops->device_teardown(ath11k_nss_priv, slot);
++	mutex_unlock(&ath11k_nss_ops_lock);
++	pr_warn("NSSoff: %s tore down under offload -- offload REVOKED on every radio (native reap) until the next arm\n",
++		dev_name(ab->dev));
++}
++
++/*
++ * The provider saw the engine forward frames of the station with this address (an armed flow's
++ * hit counter moved): stamp the station. Process context; the peer list under base_lock.
++ */
++void ath11k_nss_sta_active(const u8 *addr)
++{
++	int slot;
++
++	for (slot = 0; slot < 4; slot++) {
++		struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++		struct ath11k_peer *peer;
++
++		if (!ab)
++			continue;
++		spin_lock_bh(&ab->base_lock);
++		peer = ath11k_peer_find_by_addr(ab, addr);
++		if (peer && peer->sta)
++			WRITE_ONCE(ath11k_sta_to_arsta(peer->sta)->nss_last_rx, jiffies);
++		spin_unlock_bh(&ab->base_lock);
++	}
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_sta_active);
++
++/* how long after the engine last forwarded for it a station is still reported active */
++#define ATH11K_NSS_RX_LIVENESS_MS	120000u
++
++/*
++ * The engine forwards an offloaded station's uplink invisibly to mac80211, so its last_rx goes
++ * stale and hostapd would deauthenticate an active client for inactivity. Report inactive_time
++ * from the engine's last forwarding for THIS station (the provider's flow hit counters, polled
++ * about once a second), lapsing back to mac80211's value once that has been quiet so an idle or
++ * departed station still ages out. A station the engine never forwarded for is mac80211's alone:
++ * every frame of its reached the host.
++ */
++void ath11k_nss_sta_statistics(struct ath11k *ar, struct ath11k_sta *arsta,
++			       struct station_info *sinfo)
++{
++	unsigned long last = READ_ONCE(arsta->nss_last_rx), idle;
++
++	if (!ath11k_nss_offload || !last || !ath11k_nss_dev_offloaded(ar->ab))
++		return;
++	idle = jiffies - last;
++	if (idle < msecs_to_jiffies(ATH11K_NSS_RX_LIVENESS_MS)) {
++		sinfo->inactive_time = jiffies_to_msecs(idle);
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
++	}
++}
++
++/* ---- the refill buffers the engine may re-post: the provider's table ---- */
++
++/*
++ * While the host reaps natively under the offload (the engine idled for a handshake, or its
++ * liveness fallback), every buffer it takes back was part of the engine's pool, and with the
++ * refill ring full the replenish cannot post a replacement: the pool shrinks by (take-backs -
++ * posts) per native window. Counted per [slot][pdev] and handed back as spares at the next
++ * grant (ath11k_nss_topup).
++ */
++static atomic_t ath11k_nss_ho_deficit[4][4];
++
++/*
++ * The offload is on but the host reaps and posts natively (the engine is idled, or not granted
++ * the rings yet): the take-backs and posts of this window are the ath11k_nss_ho_deficit.
++ */
++static bool ath11k_nss_ho_native(void)
++{
++	const struct ath11k_nss_ops *ops;
++	bool native;
++
++	if (!ath11k_nss_offload)
++		return false;
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	native = ops && !ops->fw_reaps(ath11k_nss_priv);
++	rcu_read_unlock();
++	return native;
++}
++
++/* the provider's buffer-table calls (softirq and process context) */
++static void ath11k_nss_tbl_set(struct ath11k_base *ab, int pdev, u32 buf_id, u32 paddr)
++{
++	const struct ath11k_nss_ops *ops;
++	int slot = ath11k_nss_slot_of(ab);
++
++	if (slot < 0 || buf_id == 0)
++		return;
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops)
++		ops->rx_buf(ath11k_nss_priv, slot, pdev, buf_id, paddr);
++	rcu_read_unlock();
++}
++
++static void ath11k_nss_tbl_gone(struct ath11k_base *ab, int pdev, u32 buf_id)
++{
++	const struct ath11k_nss_ops *ops;
++	int slot = ath11k_nss_slot_of(ab);
++
++	if (slot < 0 || buf_id == 0)
++		return;
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops)
++		ops->rx_buf_gone(ath11k_nss_priv, slot, pdev, buf_id);
++	rcu_read_unlock();
++}
++
++void ath11k_nss_buftab_set(struct ath11k_base *ab, int pdev, u32 buf_id,
++			   dma_addr_t paddr)
++{
++	if (!ath11k_nss_dev_offloaded(ab))
++		return;			/* not an offloaded device */
++	if (!ath11k_nss_offload)
++		return;			/* nobody re-posts from the table: seeded at the grant */
++	ath11k_nss_tbl_set(ab, pdev, buf_id, lower_32_bits(paddr));
++}
++
++static inline void ath11k_nss_buftab_clr_ex(struct ath11k_base *ab, int pdev, u32 buf_id,
++					    bool handoff)
++{
++	if (!ath11k_nss_dev_offloaded(ab))
++		return;			/* see ath11k_nss_buftab_set */
++	if (!ath11k_nss_offload)
++		return;			/* see ath11k_nss_buftab_set */
++	/*
++	 * Every caller is an idr_remove: the host has taken the buffer back, and the provider
++	 * marks it so the engine refuses to re-post it from now on.
++	 */
++	ath11k_nss_tbl_gone(ab, pdev, buf_id);
++	/*
++	 * That cannot undo a post the engine made before now, so a take-back while the engine
++	 * owns the refill ring is counted: it is the exposure of that window. A handoff is not a
++	 * take-back -- the engine excepted the buffer to the host and never re-posts an excepted
++	 * buffer.
++	 */
++	if (!handoff && ath11k_nss_owns_refill(ab))
++		atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_HOST_FREE_ARMED]);
++	else if (!handoff && ath11k_nss_ho_native()) {
++		int slot = ath11k_nss_slot_of(ab);
++
++		if (slot >= 0 && pdev < 4)
++			atomic_inc(&ath11k_nss_ho_deficit[slot][pdev]);
++	}
++}
++
++void ath11k_nss_buftab_clr(struct ath11k_base *ab, int pdev, u32 buf_id)
++{
++	ath11k_nss_buftab_clr_ex(ab, pdev, buf_id, false);
++}
++
++static void ath11k_nss_clr_batch_eval(struct ath11k_base *ab, struct ath11k_nss_clr_batch *b)
++{
++	int slot = ath11k_nss_slot_of(ab);
++
++	b->state = -1;
++	if (slot < 0 || !(READ_ONCE(ath11k_nss_dev_mask) & BIT(slot)) || !ath11k_nss_offload)
++		return;			/* == the dev_offloaded / offload gates of buftab_clr_ex */
++	b->state = 1;
++	b->slot = slot;
++	b->owns = ath11k_nss_owns_refill(ab);
++	b->native = !b->owns && ath11k_nss_ho_native();
++}
++
++/* ath11k_nss_buftab_clr(ab, pdev, buf_id) with the predicates taken from the batch */
++void ath11k_nss_buftab_clr_batch(struct ath11k_base *ab,
++				 struct ath11k_nss_clr_batch *b,
++				 int pdev, u32 buf_id)
++{
++	if (unlikely(!b->state))
++		ath11k_nss_clr_batch_eval(ab, b);
++	if (b->state < 0)
++		return;
++	if (pdev < 0 || pdev > 1)
++		return;
++	ath11k_nss_tbl_gone(ab, pdev, buf_id);
++	if (b->owns)
++		b->armed++;
++	else if (b->native)
++		b->deficit[pdev]++;
++}
++
++void ath11k_nss_clr_batch_flush(struct ath11k_base *ab, struct ath11k_nss_clr_batch *b)
++{
++	int i;
++
++	if (b->state <= 0)
++		return;
++	if (b->armed)
++		atomic_add(b->armed, &ab->nss_stats[ATH11K_NSS_STAT_HOST_FREE_ARMED]);
++	for (i = 0; i < 4; i++)
++		if (b->deficit[i])
++			atomic_add(b->deficit[i], &ath11k_nss_ho_deficit[b->slot][i]);
++}
++
++/*
++ * Seed the provider's table with every buffer the device's refill idr holds now: the
++ * incremental hooks report nothing while the offload is off, so the buffers posted before the
++ * grant -- most of the ring -- would otherwise be missing from it. Under the idr lock.
++ */
++static void ath11k_nss_buftab_seed(struct ath11k_base *ab)
++{
++	int i;
++
++	if (!ab || !ath11k_nss_dev_offloaded(ab))
++		return;			/* only an offloaded device's buffers */
++	for (i = 0; i < ab->num_radios; i++) {
++		struct ath11k *ar = ab->pdevs[i].ar;
++		struct dp_rxdma_ring *rr;
++		struct sk_buff *skb;
++		int buf_id;
++
++		if (!ar)
++			continue;
++		rr = &ar->dp.rx_refill_buf_ring;
++		spin_lock_bh(&rr->idr_lock);
++		idr_for_each_entry(&rr->bufs_idr, skb, buf_id)
++			ath11k_nss_buftab_set(ab, i, (u32)buf_id,
++					      ATH11K_SKB_RXCB(skb)->paddr);
++		spin_unlock_bh(&rr->idr_lock);
++	}
++}
++
++/*
++ * Host -> firmware handoff, process context: the live refill buffers into the provider's table
++ * (it reset the table first).
++ */
++void ath11k_nss_seed_buffers(int slot)
++{
++	ath11k_nss_buftab_seed(ath11k_nss_slot_dev(slot));
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_seed_buffers);
++
++/*
++ * The replenish reports buffers to the provider's table only for an offloaded device's refill
++ * ring: the same replenisher feeds the monitor and error rings, whose buf_ids would collide
++ * with the refill ring's.
++ */
++bool ath11k_nss_refill_ring(struct ath11k_base *ab, int mac_id, struct dp_rxdma_ring *rx_ring)
++{
++	return ath11k_nss_dev_offloaded(ab) &&
++	       mac_id < ab->num_radios && ab->pdevs[mac_id].ar &&
++	       rx_ring == &ab->pdevs[mac_id].ar->dp.rx_refill_buf_ring;
++}
++
++/*
++ * Replenish: the slot whose ath11k_nss_ho_deficit a native post into the engine's ring pays
++ * back, or -1.
++ */
++int ath11k_nss_ho_slot(struct ath11k_base *ab, int mac_id, bool nss_refill)
++{
++	return (nss_refill && mac_id < 4 && ath11k_nss_ho_native()) ? ath11k_nss_slot_of(ab) : -1;
++}
++
++void ath11k_nss_ho_posted(int ho_slot, int mac_id, int posted)
++{
++	if (ho_slot >= 0 && posted)
++		atomic_sub(posted, &ath11k_nss_ho_deficit[ho_slot][mac_id]);
++}
++
++/* ---- the buffers exchanged with the engine ---- */
++
++/*
++ * The logical pdev, slot * 2 + mac: two devices' pdevs share the cookie's pdev bits, so every
++ * table shared with the engine is indexed by it. Out of range (no slot) returns
++ * ATH11K_NSS_LPDEVS so a bound check refuses it.
++ */
++#define ATH11K_NSS_LPDEVS	4u
++static inline u32 ath11k_nss_lpdev(struct ath11k_base *ab, int mac)
++{
++	int slot = ab ? ath11k_nss_slot_of(ab) : -1;
++
++	if (slot < 0 || mac < 0 || mac > 1)
++		return ATH11K_NSS_LPDEVS;
++	return (u32)slot * 2u + (u32)mac;
++}
++
++/*
++ * Allocate `want` RX buffers for mac `i` of `ab` and hand them to the engine through the
++ * provider's return ring (never posted to the refill ring by the host). Returns how many it
++ * took. Process context: sleeps while the return ring drains.
++ */
++static unsigned int ath11k_nss_spare_push(struct ath11k_base *ab, int i, unsigned int want,
++					  const char *why)
++{
++	struct ath11k *ar = ab->pdevs[i].ar;
++	struct dp_rxdma_ring *rr;
++	unsigned int n, done = 0;
++	bool stuck = false;
++
++	if (!ar || !want)
++		return 0;
++	rr = &ar->dp.rx_refill_buf_ring;
++	for (n = 0; n < want && !stuck; n++) {
++		struct sk_buff *skb;
++		dma_addr_t paddr;
++		int buf_id, tries;
++
++		skb = ath11k_dp_rx_alloc_guarded_skb(true);
++		if (!skb)
++			break;
++		paddr = dma_map_single(ab->dev, skb->data,
++				       skb->len + skb_tailroom(skb),
++				       DMA_FROM_DEVICE);
++		if (dma_mapping_error(ab->dev, paddr)) {
++			dev_kfree_skb_any(skb);
++			break;
++		}
++		spin_lock_bh(&rr->idr_lock);
++		buf_id = idr_alloc(&rr->bufs_idr, skb, 1, ATH11K_NSS_BUF_ID_END, GFP_ATOMIC);
++		if (buf_id > 0)
++			ath11k_nss_buftab_set(ab, i, (u32)buf_id, paddr);
++		spin_unlock_bh(&rr->idr_lock);
++		if (buf_id <= 0) {
++			dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
++					 DMA_FROM_DEVICE);
++			dev_kfree_skb_any(skb);
++			break;
++		}
++		ATH11K_SKB_RXCB(skb)->paddr = paddr;
++		/*
++		 * the return ring is as deep as the refill ring and the engine drains it
++		 * once granted, so a default-sized pool never waits here
++		 */
++		for (tries = 0; tries < 50; tries++) {
++			if (ath11k_nss_rbr_return(ab, i, (u32)buf_id, paddr, ATH11K_NSS_RBR_SPARE))
++				break;
++			msleep(2);
++		}
++		if (tries == 50) {
++			/* not handed over: take it back, stop */
++			spin_lock_bh(&rr->idr_lock);
++			idr_remove(&rr->bufs_idr, buf_id);
++			ath11k_nss_buftab_clr(ab, i, (u32)buf_id);
++			spin_unlock_bh(&rr->idr_lock);
++			dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
++					 DMA_FROM_DEVICE);
++			dev_kfree_skb_any(skb);
++			stuck = true;
++			break;
++		}
++		done++;
++	}
++	ath11k_warn(ab, "NSS spare pool (%s): mac%d handed %u of %u extra rx buffers to the fw via rbr%s\n",
++		    why, i, done, want, stuck ? " (rbr ring not draining)" : "");
++	return done;
++}
++
++static void ath11k_nss_spare_seed(struct ath11k_base *ab)
++{
++	unsigned int want = READ_ONCE(ath11k_nss_spare_bufs);
++	int idx, i;
++
++	if (!ab || !want || !ath11k_nss_dev_offloaded(ab))
++		return;
++	idx = ath11k_nss_slot_of(ab);
++	if (idx < 0 || ath11k_nss_spares_seeded[idx])
++		return;
++	ath11k_nss_spares_seeded[idx] = true;
++	for (i = 0; i < ab->num_radios; i++)
++		if (READ_ONCE(ath11k_nss_spare_mask) & BIT(ath11k_nss_lpdev(ab, i)))
++			ath11k_nss_spare_push(ab, i, want, "grant");
++}
++
++/* the grant's spare buffers, once per device */
++void ath11k_nss_seed_spares(int slot)
++{
++	ath11k_nss_spare_seed(ath11k_nss_slot_dev(slot));
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_seed_spares);
++
++/*
++ * The buffers the host consumed from the engine's pool while it reaped natively, handed back at
++ * a grant (only with a spare pool: an engine without one would overfill its ring).
++ */
++void ath11k_nss_topup(int slot)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	unsigned int pushed;
++	int i;
++
++	if (!ab || !ath11k_nss_dev_offloaded(ab))
++		return;
++	for (i = 0; i < 4; i++) {
++		int d = atomic_xchg(&ath11k_nss_ho_deficit[slot][i], 0);
++
++		if (d <= 0 || !READ_ONCE(ath11k_nss_spare_bufs) ||
++		    i >= ab->num_radios || !ab->pdevs[i].ar)
++			continue;
++		pushed = ath11k_nss_spare_push(ab, i, d, "handoff top-up");
++		atomic_add(pushed, &ab->nss_stats[ATH11K_NSS_STAT_HO_TOPUP]);
++		/* a short push (no memory, the return ring not draining) leaves the rest owed */
++		if (pushed < (unsigned int)d)
++			atomic_add(d - (int)pushed, &ath11k_nss_ho_deficit[slot][i]);
++	}
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_topup);
++
++/* ---- buffers the firmware hands back (the provider runs its rings) ---- */
++
++/*
++ * Take an excepted buffer by its cookie (the pdev and buf_id ath11k set at refill): out of the
++ * refill idr, and out of the provider's table as a handoff (the firmware gave it to us).
++ */
++/* paddr: the buffer the firmware reaped under the cookie (0 = an entry that does not say) */
++static struct sk_buff *ath11k_nss_take_rxbuf(struct ath11k_base *ab, u32 cookie, u32 paddr,
++					     int *mac_out, u32 *buf_id_out)
++{
++	u32 buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
++	u32 mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
++	struct dp_rxdma_ring *rr;
++	struct ath11k *ar;
++	struct sk_buff *skb;
++
++	if (buf_id == 0 || mac_id >= (u32)ab->num_radios)
++		return NULL;
++	ar = ab->pdevs[mac_id].ar;
++	if (!ar)
++		return NULL;
++	rr = &ar->dp.rx_refill_buf_ring;
++	spin_lock_bh(&rr->idr_lock);
++	skb = idr_find(&rr->bufs_idr, buf_id);
++	if (skb && paddr && ATH11K_SKB_RXCB(skb)->paddr != paddr) {
++		static unsigned long _st;
++
++		/* the id was re-bound since the firmware reaped under it: this buffer is the MAC's */
++		spin_unlock_bh(&rr->idr_lock);
++		if (printk_timed_ratelimit(&_st, 300))
++			ath11k_warn(ab, "EXC take_rxbuf STALE cookie=0x%06x buf_id=%u mac=%u: names 0x%llx, the firmware reaped 0x%x\n",
++				    cookie, buf_id, mac_id, (u64)ATH11K_SKB_RXCB(skb)->paddr, paddr);
++		return NULL;
++	}
++	if (skb)
++		idr_remove(&rr->bufs_idr, buf_id);
++	spin_unlock_bh(&rr->idr_lock);
++	if (!skb) {
++		static unsigned long _mt;
++
++		if (printk_timed_ratelimit(&_mt, 300))
++			ath11k_warn(ab, "EXC take_rxbuf MISS cookie=0x%06x buf_id=%u mac=%u (already reaped?)\n",
++				    cookie, buf_id, mac_id);
++		return NULL;
++	}
++	ath11k_nss_buftab_clr_ex(ab, mac_id, buf_id, true);
++	*mac_out = (int)mac_id;
++	*buf_id_out = buf_id;
++	return skb;
++}
++
++int ath11k_nss_rx_deliver(int slot, struct napi_struct *napi, struct ath11k_nss_rx_entry *e,
++			  int n, bool replenish)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct sk_buff_head ml[MAX_RADIOS];
++	int nrep[MAX_RADIOS] = {0};
++	int i, k, found = 0;
++
++	if (!ab)
++		return 0;
++	for (i = 0; i < MAX_RADIOS; i++)
++		__skb_queue_head_init(&ml[i]);
++	for (k = 0; k < n; k++) {
++		struct ath11k_skb_rxcb *rxcb;
++		struct sk_buff *skb;
++		int mac = 0;
++
++		e[k].mac = -1;
++		skb = ath11k_nss_take_rxbuf(ab, e[k].cookie, e[k].paddr_valid ? e[k].paddr : 0u,
++					    &mac, &e[k].buf_id);
++		if (!skb)
++			continue;
++		rxcb = ATH11K_SKB_RXCB(skb);
++		dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
++				 DMA_FROM_DEVICE);
++		if (e[k].reo_valid) {
++			/*
++			 * as the host's own REO reap sets them: without the peer_id a non-first
++			 * A-MSDU subframe (no valid addr2 in its rx_desc) finds no peer and mac80211
++			 * drops it
++			 */
++			rxcb->is_first_msdu = !!(e[k].msdu_info0 &
++						 RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU);
++			rxcb->is_last_msdu = !!(e[k].msdu_info0 &
++						RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU);
++			rxcb->is_continuation = !!(e[k].msdu_info0 &
++						   RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
++			rxcb->peer_id = FIELD_GET(RX_MPDU_DESC_META_DATA_PEER_ID, e[k].meta);
++			rxcb->tid = FIELD_GET(HAL_REO_DEST_RING_INFO0_RX_QUEUE_NUM,
++					      e[k].reo_info0) & 0xff;
++		} else {
++			/* a control frame is a single complete MSDU/MPDU */
++			rxcb->is_first_msdu = true;
++			rxcb->is_last_msdu = true;
++			rxcb->is_continuation = false;
++		}
++		rxcb->is_frag = false;
++		rxcb->mac_id = mac;
++		rxcb->is_eapol = e[k].eapol;	/* keeps EAPOL off the 802.3 fast-rx path */
++		__skb_queue_tail(&ml[mac], skb);
++		nrep[mac]++;
++		found++;
++		e[k].mac = (s8)mac;
++	}
++	/*
++	 * deliver, then refill: natively unless the firmware is the refill producer (the provider
++	 * then returns a replacement into each consumed slot)
++	 */
++	for (i = 0; i < ab->num_radios; i++) {
++		struct ath11k *ar = ab->pdevs[i].ar;
++
++		if (!nrep[i] || !ar)
++			continue;
++		ath11k_dp_rx_process_received_packets(ab, napi, &ml[i], i);
++		if (replenish)
++			ath11k_dp_rxbufs_replenish(ab, i, &ar->dp.rx_refill_buf_ring, nrep[i],
++						   ab->hw_params.hal_params->rx_buf_rbm);
++	}
++	return found;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_rx_deliver);
++
++int ath11k_nss_rx_alloc(int slot, int mac, u32 *buf_id_out, u32 *info0, u32 *info1)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct ath11k_buffer_addr binfo;
++	struct dp_rxdma_ring *rr;
++	struct sk_buff *skb;
++	struct ath11k *ar;
++	dma_addr_t paddr;
++	u32 cookie;
++	int buf_id;
++
++	if (!ab || mac < 0 || mac >= ab->num_radios || !ab->pdevs[mac].ar)
++		return -ENODEV;
++	ar = ab->pdevs[mac].ar;
++	rr = &ar->dp.rx_refill_buf_ring;
++	skb = ath11k_dp_rx_alloc_guarded_skb(true);	/* guarded like every refill buffer; kept */
++	if (!skb)
++		return -ENOMEM;
++	paddr = dma_map_single(ab->dev, skb->data, skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++	if (dma_mapping_error(ab->dev, paddr)) {
++		dev_kfree_skb_any(skb);
++		return -EIO;
++	}
++	spin_lock_bh(&rr->idr_lock);
++	buf_id = idr_alloc(&rr->bufs_idr, skb, 1, ATH11K_NSS_BUF_ID_END, GFP_ATOMIC);
++	spin_unlock_bh(&rr->idr_lock);
++	if (buf_id <= 0) {
++		dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++		dev_kfree_skb_any(skb);
++		return -ENOSPC;
++	}
++	ATH11K_SKB_RXCB(skb)->paddr = paddr;
++	/* the firmware re-posts it by its cookie: the table must hold the fresh address */
++	ath11k_nss_buftab_set(ab, mac, buf_id, paddr);
++	cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac) |
++		 FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, buf_id);
++	ath11k_hal_rx_buf_addr_info_set(&binfo, paddr, cookie,
++					ab->hw_params.hal_params->rx_buf_rbm);
++	*buf_id_out = (u32)buf_id;
++	*info0 = binfo.info0;
++	*info1 = binfo.info1;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_rx_alloc);
++
++/*
++ * A buffer the engine held when it stopped (its shutdown manifest, or a return it never consumed)
++ * is the host's again for good: out of the refill idr, unmapped and freed -- only while the idr
++ * still names that buffer under the cookie (-ENOENT: no buffer under it, -ESTALE: another). Process context,
++ * the engine held.
++ */
++int ath11k_nss_rx_reclaim(int slot, u32 info0, u32 info1)
++{
++	struct ath11k_base *ab = ath11k_nss_slot_dev(slot);
++	struct ath11k_buffer_addr b = { .info0 = info0, .info1 = info1 };
++	struct dp_rxdma_ring *rr;
++	struct sk_buff *skb;
++	dma_addr_t paddr;
++	u32 cookie, buf_id, mac;
++	u8 rbm;
++
++	if (!ab)
++		return -ENODEV;
++	ath11k_hal_rx_buf_addr_info_get(&b, &paddr, &cookie, &rbm);
++	buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
++	mac = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
++	if (!buf_id || mac >= (u32)ab->num_radios || !ab->pdevs[mac].ar)
++		return -EINVAL;
++	rr = &ab->pdevs[mac].ar->dp.rx_refill_buf_ring;
++	spin_lock_bh(&rr->idr_lock);
++	skb = idr_find(&rr->bufs_idr, buf_id);
++	if (!skb || ATH11K_SKB_RXCB(skb)->paddr != paddr) {
++		spin_unlock_bh(&rr->idr_lock);
++		return skb ? -ESTALE : -ENOENT;
++	}
++	idr_remove(&rr->bufs_idr, buf_id);
++	spin_unlock_bh(&rr->idr_lock);
++	dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++	dev_kfree_skb_any(skb);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_rx_reclaim);
++
++/*
++ * Hand an errored RX buffer back to the engine through the provider's return ring instead of
++ * freeing it. The engine re-posts buffers by cookie, so the skb stays in the refill idr under
++ * the same buf_id: freeing and reallocating it would leave a cookie the engine still holds
++ * naming a different skb, and a later error return would free that one twice.
++ *
++ * True when the buffer was handled (handed over, or nothing to re-post). False when it was
++ * not taken: the caller frees and replenishes it. That puts a second producer on the refill
++ * ring for one descriptor, which beats losing a buffer per RX error until the ring drains.
++ *
++ * A return whose error descriptor names a different buffer than the one ath11k holds under
++ * the cookie is refused and counted: the held buffer is still at the MAC, so re-posting it is
++ * a double post. The returned buffer is dropped -- one buffer per event, and rare. The
++ * provider is told buf_id, so it can check that its table names this buffer.
++ */
++bool ath11k_nss_rbr_return(struct ath11k_base *ab, int mac_id, u32 buf_id,
++			   dma_addr_t want, int path)
++{
++	const struct ath11k_nss_ops *ops;
++	struct ath11k_buffer_addr binfo;
++	struct dp_rxdma_ring *rr;
++	struct ath11k *ar;
++	struct sk_buff *skb;
++	dma_addr_t paddr = 0;
++	u32 cookie;
++	bool taken = false;
++	int slot = ath11k_nss_slot_of(ab);
++
++	/*
++	 * A device the engine does not reap owns its own error buffers and keeps the free and
++	 * replenish path; handing one over would post it into another device's ring.
++	 */
++	if (!ath11k_nss_dev_offloaded(ab))
++		return false;
++
++	if (slot < 0)
++		return false;
++	if (mac_id < 0 || mac_id >= ab->num_radios || path < 0 || path >= ATH11K_NSS_RBR_PATHS)
++		return false;
++	ar = ab->pdevs[mac_id].ar;
++	if (!ar)
++		return false;
++	rr = &ar->dp.rx_refill_buf_ring;
++
++	/* read the buffer's paddr without removing it from the idr: the cookie stays valid */
++	spin_lock_bh(&rr->idr_lock);
++	skb = idr_find(&rr->bufs_idr, buf_id);
++	if (skb)
++		paddr = ATH11K_SKB_RXCB(skb)->paddr;
++	spin_unlock_bh(&rr->idr_lock);
++	if (!skb) {
++		/* a stale cookie: nothing to re-post and nothing to free, so no fallback either */
++		atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_STALE + path]);
++		return true;
++	}
++
++	/* the error descriptor names a different buffer than the one held under buf_id */
++	if (want && paddr != want) {
++		atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_REFUSED + path]);
++		return true;	/* handled: not re-posted */
++	}
++
++	cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac_id) |
++		 FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, buf_id);
++	ath11k_hal_rx_buf_addr_info_set(&binfo, paddr, cookie,
++					ab->hw_params.hal_params->rx_buf_rbm);
++
++	/*
++	 * the provider's return ring; not taken (no ring, or full: the engine stopped reclaiming)
++	 * -> the host frees and replenishes it, which beats a monotonic pool drain
++	 */
++	rcu_read_lock();
++	ops = rcu_dereference(ath11k_nss_ops);
++	if (ops)
++		taken = ops->rx_return(ath11k_nss_priv, slot, mac_id, buf_id, binfo.info0,
++				       binfo.info1);
++	rcu_read_unlock();
++	if (taken)
++		atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_RET + path]);
++	return taken;
++}
++
++/*
++ * The provider's engine is held for good -- stopped, its image gone, every buffer it held reclaimed
++ * -- so the offload's per-boot state goes back to what it was before the first grant, and a fresh
++ * image can be armed and granted again. The radios are the host's already (the provider quiesced
++ * and resynced them): from here every hook is the native path.
++ */
++void ath11k_nss_reset(void)
++{
++	int s, i;
++
++	WRITE_ONCE(ath11k_nss_exc_deliver, false);
++	WRITE_ONCE(ath11k_nss_offload, false);
++	synchronize_net();	/* no RX poll still runs the offloaded path */
++	for (s = 0; s < 4; s++)
++		for (i = 0; i < 4; i++)
++			atomic_set(&ath11k_nss_ho_deficit[s][i], 0);
++	WRITE_ONCE(ath11k_nss_spare_bufs, 0);
++	WRITE_ONCE(ath11k_nss_spare_mask, 0);
++	memset(ath11k_nss_spares_seeded, 0, sizeof(ath11k_nss_spares_seeded));
++	WRITE_ONCE(ath11k_nss_dp_teardown, false);
++	WRITE_ONCE(ath11k_nss_torn_mask, 0);
++	WRITE_ONCE(ath11k_nss_dev_mask, READ_ONCE(ath11k_nss_served_mask));
++	pr_info("NSSoff: offload state reset: the radios can be granted again\n");
++}
++EXPORT_SYMBOL_GPL(ath11k_nss_reset);
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.h
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: BSD-3-Clause-Clear */
++/*
++ * The hooks between the ath11k datapath and the datapath offload
++ * (nss_offload.c, CPTCFG_ATH11K_NSS_OFFLOAD). The rest of ath11k calls these at fixed points of
++ * the ring lifecycle, the RX poll, the replenish, the RX-error returns, TX ring selection and
++ * completion, vdev/peer setup, station state and debugfs. With the option off every hook is an
++ * empty inline and ath11k is the stock driver.
++ */
++#ifndef ATH11K_NSS_OFFLOAD_H
++#define ATH11K_NSS_OFFLOAD_H
++
++#include <linux/bitfield.h>
++#include <linux/limits.h>
++#include <linux/types.h>
++#include "core.h"
++#include "hal_desc.h"
++
++struct station_info;
++
++/* where a buffer handed back to the engine comes from: an RX-error path, or the spare pool */
++#define ATH11K_NSS_RBR_REO	0
++#define ATH11K_NSS_RBR_WBM	1
++#define ATH11K_NSS_RBR_RXDMA	2
++#define ATH11K_NSS_RBR_SPARE	3	/* not an error: the spare pool handed to the engine */
++#define ATH11K_NSS_RBR_PATHS	4
++
++/*
++ * The full buffer address a WBM release descriptor carries: info0 = low 32 bits, info1[7:0] =
++ * the high byte.
++ */
++static inline dma_addr_t ath11k_nss_wbm_buf_pa(const void *desc)
++{
++	const struct ath11k_buffer_addr *b = &((const struct hal_wbm_release_ring *)desc)->buf_addr_info;
++
++	return (dma_addr_t)FIELD_GET(BUFFER_ADDR_INFO0_ADDR, b->info0) |
++	       ((dma_addr_t)FIELD_GET(BUFFER_ADDR_INFO1_ADDR, b->info1) << 32);
++}
++
++/* dp_rx.c helpers the offload uses */
++struct sk_buff *ath11k_dp_rx_alloc_guarded_skb(bool long_lived);
++void ath11k_dp_rx_process_received_packets(struct ath11k_base *ab,
++					   struct napi_struct *napi,
++					   struct sk_buff_head *msdu_list,
++					   int mac_id);
++
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++
++/* ring lifecycle */
++void ath11k_nss_reo_setup(struct ath11k_base *ab);
++void ath11k_dp_nss_relay_free(struct ath11k_base *ab);
++
++/* the vdev and peer tables (publish_peers: caller holds ab->base_lock) */
++void ath11k_dp_nss_publish_vdev(struct ath11k *ar, struct ath11k_vif *arvif);
++void ath11k_dp_nss_unpublish_vdev(struct ath11k *ar, struct ath11k_vif *arvif);
++void ath11k_dp_nss_publish_peers(struct ath11k_base *ab);
++
++/* TX: the reserved TCL rings and the engine's own completions */
++/*
++ * Ownership mark inside DP_TX_DESC_ID_MSDU_ID for descriptors the engine injected: bit 16 of
++ * the msdu_id field. ath11k allocates msdu_id below DP_TX_IDR_SIZE, so it never sets this bit,
++ * and the TX completion handler drops a marked completion before the idr lookup -- otherwise
++ * the engine's handle could collide with a live msdu_id and free an skb still in flight.
++ * The same mark as NSS_DL_TX_COOKIE_MARK in nss_abi_wifi.h (desc_id bit 18).
++ */
++#define ATH11K_NSS_TX_COOKIE_MARK	BIT(16)
++static_assert(DP_TX_IDR_SIZE <= ATH11K_NSS_TX_COOKIE_MARK,
++	      "ath11k msdu_id space overlaps the NSS TX cookie ownership mark");
++u8 ath11k_nss_tx_host_rings(struct ath11k_base *ab, u8 rings);
++void ath11k_nss_tx_compl_skip(struct ath11k_base *ab);
++
++static inline bool ath11k_nss_tx_compl_foreign(struct ath11k_base *ab, u32 msdu_id)
++{
++	if (likely(!(msdu_id & ATH11K_NSS_TX_COOKIE_MARK)))
++		return false;
++	ath11k_nss_tx_compl_skip(ab);
++	return true;
++}
++
++bool ath11k_nss_tx_drained(void);	/* every slot's reserved rings have drained */
++bool ath11k_nss_tx_drained_dev(struct ath11k_base *ab);	/* ...for one device */
++int ath11k_nss_tx_rsvd_first(struct ath11k_base *ab);	/* first TCL data ring the engine has */
++
++/* debugfs soc_dp_stats rows */
++int ath11k_nss_debugfs_soc_stats(struct ath11k_base *ab, char *buf, int len, int size);
++
++extern bool ath11k_nss_offload;
++
++/* the offload is granted (set by ath11k_nss_grant) */
++static inline bool ath11k_nss_active(void)
++{
++	return ath11k_nss_offload;
++}
++
++/* RX: who reaps the REO rings, and who produces into the refill ring */
++void ath11k_nss_pdev_teardown(struct ath11k_base *ab);
++bool ath11k_nss_rx_poll(struct ath11k_base *ab, struct napi_struct *napi, int ring_id);
++bool ath11k_nss_owns_refill(struct ath11k_base *ab);	/* the engine is the only refill producer */
++bool ath11k_nss_fastpath_active(void);
++
++/* mac80211 station hooks */
++void ath11k_nss_sta_statistics(struct ath11k *ar, struct ath11k_sta *arsta,
++			       struct station_info *sinfo);
++
++/* the provider's cookie -> paddr buffer table the engine re-posts from */
++bool ath11k_nss_refill_ring(struct ath11k_base *ab, int mac_id, struct dp_rxdma_ring *rx_ring);
++int ath11k_nss_ho_slot(struct ath11k_base *ab, int mac_id, bool nss_refill);
++void ath11k_nss_ho_posted(int ho_slot, int mac_id, int posted);
++void ath11k_nss_buftab_set(struct ath11k_base *ab, int pdev, u32 buf_id,
++			   dma_addr_t paddr);
++void ath11k_nss_buftab_clr(struct ath11k_base *ab, int pdev, u32 buf_id);
++
++/*
++ * ath11k_nss_buftab_clr for a whole NAPI poll: the offload state (slot, refill owner, native
++ * window) does not change within a poll, so it is evaluated once at the first buffer, and the
++ * counts are added once at the end instead of contending on atomics shared by the device's REO
++ * NAPIs. Each buffer is still reported under the caller's idr_lock.
++ */
++struct ath11k_nss_clr_batch {
++	s8 state;		/* 0 = not evaluated, 1 = table live, -1 = not ours / offload off */
++	bool owns;		/* ath11k_nss_owns_refill() at evaluation */
++	bool native;		/* !owns && ath11k_nss_ho_native() at evaluation */
++	u8 slot;
++	u32 armed;		/* -> ATH11K_NSS_STAT_HOST_FREE_ARMED */
++	u32 deficit[4];		/* -> ath11k_nss_ho_deficit[slot][pdev] */
++};
++
++static inline void ath11k_nss_clr_batch_init(struct ath11k_nss_clr_batch *b)
++{
++	memset(b, 0, sizeof(*b));
++}
++
++void ath11k_nss_buftab_clr_batch(struct ath11k_base *ab,
++				 struct ath11k_nss_clr_batch *b,
++				 int pdev, u32 buf_id);
++void ath11k_nss_clr_batch_flush(struct ath11k_base *ab, struct ath11k_nss_clr_batch *b);
++
++/* RX-error buffer return to the engine's pool */
++bool ath11k_nss_rbr_return(struct ath11k_base *ab, int mac_id, u32 buf_id,
++			   dma_addr_t want, int path);
++
++#else /* !CPTCFG_ATH11K_NSS_OFFLOAD */
++
++static inline void ath11k_nss_reo_setup(struct ath11k_base *ab) { }
++static inline void ath11k_dp_nss_relay_free(struct ath11k_base *ab) { }
++static inline void ath11k_dp_nss_publish_vdev(struct ath11k *ar, struct ath11k_vif *arvif) { }
++static inline void ath11k_dp_nss_unpublish_vdev(struct ath11k *ar, struct ath11k_vif *arvif) { }
++static inline void ath11k_dp_nss_publish_peers(struct ath11k_base *ab) { }
++static inline u8 ath11k_nss_tx_host_rings(struct ath11k_base *ab, u8 rings) { return rings; }
++static inline bool ath11k_nss_tx_compl_foreign(struct ath11k_base *ab,
++					       u32 msdu_id) { return false; }
++static inline bool ath11k_nss_tx_drained_dev(struct ath11k_base *ab) { return false; }
++static inline int ath11k_nss_tx_rsvd_first(struct ath11k_base *ab) { return INT_MAX; }
++static inline int ath11k_nss_debugfs_soc_stats(struct ath11k_base *ab, char *buf, int len,
++					       int size) { return len; }
++static inline bool ath11k_nss_active(void) { return false; }
++static inline void ath11k_nss_pdev_teardown(struct ath11k_base *ab) { }
++static inline bool ath11k_nss_rx_poll(struct ath11k_base *ab, struct napi_struct *napi,
++				      int ring_id) { return false; }
++static inline bool ath11k_nss_owns_refill(struct ath11k_base *ab) { return false; }
++static inline bool ath11k_nss_fastpath_active(void) { return false; }
++static inline void ath11k_nss_sta_statistics(struct ath11k *ar, struct ath11k_sta *arsta,
++					     struct station_info *sinfo) { }
++struct ath11k_nss_clr_batch { };
++
++static inline bool ath11k_nss_refill_ring(struct ath11k_base *ab, int mac_id,
++					  struct dp_rxdma_ring *rx_ring) { return false; }
++static inline int ath11k_nss_ho_slot(struct ath11k_base *ab, int mac_id,
++				     bool nss_refill) { return -1; }
++static inline void ath11k_nss_ho_posted(int ho_slot, int mac_id, int posted) { }
++static inline void ath11k_nss_buftab_set(struct ath11k_base *ab, int pdev, u32 buf_id,
++					 dma_addr_t paddr) { }
++static inline void ath11k_nss_buftab_clr(struct ath11k_base *ab, int pdev, u32 buf_id) { }
++static inline void ath11k_nss_clr_batch_init(struct ath11k_nss_clr_batch *b) { }
++static inline void ath11k_nss_buftab_clr_batch(struct ath11k_base *ab,
++					       struct ath11k_nss_clr_batch *b,
++					       int pdev, u32 buf_id) { }
++static inline void ath11k_nss_clr_batch_flush(struct ath11k_base *ab,
++					      struct ath11k_nss_clr_batch *b) { }
++static inline bool ath11k_nss_rbr_return(struct ath11k_base *ab, int mac_id, u32 buf_id,
++					 dma_addr_t want, int path) { return false; }
++
++#endif /* CPTCFG_ATH11K_NSS_OFFLOAD */
++#endif
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -592,6 +592,17 @@ static int ath11k_pci_claim(struct ath11
+ 
+ 	ab->mem_ce = ab->mem;
+ 
++#ifdef CPTCFG_ATH11K_NSS_OFFLOAD
++	/*
++	 * The offload engine's view of the register window (ahb: the window itself). A PCIe
++	 * device's datapath ring pointers are all UMAC registers, reached through static window 3:
++	 * a UMAC register at offset off sits at BAR + 3 * ATH11K_PCI_WINDOW_START +
++	 * (off - HAL_SEQ_WCSS_UMAC_OFFSET), so this mem_phys makes mem_phys + off land there.
++	 */
++	ab->mem_phys = pci_resource_start(pdev, ATH11K_PCI_BAR_NUM)
++		     + 3 * ATH11K_PCI_WINDOW_START - HAL_SEQ_WCSS_UMAC_OFFSET;
++#endif
++
+ 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "pci_mem 0x%p\n", ab->mem);
+ 	return 0;
+ 
+--- a/drivers/net/wireless/ath/ath11k/peer.c
++++ b/drivers/net/wireless/ath/ath11k/peer.c
+@@ -7,6 +7,7 @@
+ #include "core.h"
+ #include "peer.h"
+ #include "debug.h"
++#include "nss_offload.h"
+ 
+ static struct ath11k_peer *ath11k_peer_find_list_by_id(struct ath11k_base *ab,
+ 						       int peer_id)
+@@ -112,6 +113,7 @@ void ath11k_peer_unmap_event(struct ath1
+ 	list_del(&peer->list);
+ 	kfree(peer);
+ 	wake_up(&ab->peer_mapping_wq);
++	ath11k_dp_nss_publish_peers(ab);
+ 
+ exit:
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -136,6 +138,7 @@ void ath11k_peer_map_event(struct ath11k
+ 		ether_addr_copy(peer->addr, mac_addr);
+ 		list_add(&peer->list, &ab->peers);
+ 		wake_up(&ab->peer_mapping_wq);
++		ath11k_dp_nss_publish_peers(ab);
+ 	}
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_DP_HTT, "peer map vdev %d peer %pM id %d\n",
+@@ -436,6 +439,10 @@ int ath11k_peer_create(struct ath11k *ar
+ 
+ 	peer->pdev_idx = ar->pdev_idx;
+ 	peer->sta = sta;
++	/* the peer map event published this peer before pdev_idx was set: publish again
++	 * now that the entry is complete (base_lock is held, as the publisher requires)
++	 */
++	ath11k_dp_nss_publish_peers(ar->ab);
+ 
+ 	if (arvif->vif->type == NL80211_IFTYPE_STATION) {
+ 		arvif->ast_hash = peer->ast_hash;
+--- a/local-symbols
++++ b/local-symbols
+@@ -167,6 +167,7 @@ ATH11K_TRACING=
+ ATH11K_SPECTRAL=
+ ATH11K_THERMAL=
+ ATH11K_CFR=
++ATH11K_NSS_OFFLOAD=
+ ATH12K=
+ ATH12K_AHB=
+ ATH12K_DEBUG=

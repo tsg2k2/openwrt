@@ -60,6 +60,7 @@ config-$(CONFIG_ATH9K_UBNTHSR) += ATH9K_UBNTHSR
 config-$(CONFIG_ATH10K_LEDS) += ATH10K_LEDS
 config-$(CONFIG_ATH10K_THERMAL) += ATH10K_THERMAL
 config-$(CONFIG_ATH11K_THERMAL) += ATH11K_THERMAL
+config-$(CONFIG_ATH11K_NSS_OFFLOAD) += ATH11K_NSS_OFFLOAD
 config-$(CONFIG_ATH12K_THERMAL) += ATH12K_THERMAL
 
 config-$(call config_package,ath9k-htc) += ATH9K_HTC
@@ -333,6 +334,14 @@ define KernelPackage/ath11k/config
                bool "Enable thermal sensors and throttling support"
                depends on PACKAGE_kmod-ath11k
                default y if TARGET_qualcommax
+
+       config ATH11K_NSS_OFFLOAD
+               bool "Enable the NSS Wi-Fi datapath offload support"
+               depends on PACKAGE_kmod-ath11k
+               default y if TARGET_qualcommax_ipq807x
+               help
+                 Builds the hooks the nss-wifi offload driver uses to take over
+                 the ath11k datapath rings on IPQ8074-class SoCs.
 
 endef
 

@@ -1,0 +1,138 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: write the offload buffer table under the refill idr lock
+
+The offload engine re-posts a reaped RX buffer by the address the
+provider's table holds for its cookie, and refuses one whose word the
+host has marked taken. The native refill writes that word under the
+idr lock, but the offload's own paths did not: the exception take and
+the RX-error take marked the id taken after dropping the lock, and the
+offload's allocation stamped the new address after dropping it. With
+the exception fan-out taking ids on one CPU while the drain allocates
+replacements on another, the lowest-free id is re-bound in between and
+the late "taken" mark lands on the live buffer: the engine refuses it
+at its first reap, and the buffer and its id leave the ring for good.
+
+Under box2-terminated 6 GHz load this cost ~65 buffers a minute; the
+QCN ring drained from ~8100 to ~2500 posted buffers in 90 minutes and
+the link decayed (REO out-of-order, PDEV resets, MCS 1-3) until the
+offload was restarted.
+
+Write every table entry under the lock that owns the id: the
+allocation, both takes, the reclaim (which left a stale address), and
+the reassembled fragment's reinject. Set the buffer's paddr before the
+idr publishes it, as lookups compare it.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -3866,25 +3866,25 @@ static int ath11k_dp_rx_h_defrag_reo_rei
+ 	if (dma_mapping_error(ab->dev, paddr))
+ 		return -ENOMEM;
+ 
++	ATH11K_SKB_RXCB(defrag_skb)->paddr = paddr;
+ 	spin_lock_bh(&rx_refill_ring->idr_lock);
+ 	buf_id = idr_alloc(&rx_refill_ring->bufs_idr, defrag_skb, 0,
+ 			   rx_refill_ring->bufs_max * 3, GFP_ATOMIC);
++	/* the engine re-posts a reaped buffer by its table entry, so a reinjected fragment's
++	 * buffer is published like every other refill buffer (without it the engine falls
++	 * back to a stale address for this id), under the lock that owns buf_id
++	 */
++	if (buf_id >= 0)
++		ath11k_nss_buftab_set(ab, dp->mac_id, buf_id, paddr);
+ 	spin_unlock_bh(&rx_refill_ring->idr_lock);
+ 	if (buf_id < 0) {
+ 		ret = -ENOMEM;
+ 		goto err_unmap_dma;
+ 	}
+ 
+-	ATH11K_SKB_RXCB(defrag_skb)->paddr = paddr;
+ 	cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_PDEV_ID, dp->mac_id) |
+ 		 FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, buf_id);
+ 
+-	/* the engine re-posts a reaped buffer by its table entry, so a reinjected fragment's
+-	 * buffer is published like every other refill buffer; without it the engine falls
+-	 * back to a stale address for this id
+-	 */
+-	ath11k_nss_buftab_set(ab, dp->mac_id, buf_id, paddr);
+-
+ 	ath11k_hal_rx_buf_addr_info_set(msdu0, paddr, cookie,
+ 					ab->hw_params.hal_params->rx_buf_rbm);
+ 
+--- a/drivers/net/wireless/ath/ath11k/nss_offload.c
++++ b/drivers/net/wireless/ath/ath11k/nss_offload.c
+@@ -2116,8 +2116,11 @@ static struct sk_buff *ath11k_nss_take_r
+ 				    cookie, buf_id, mac_id, (u64)ATH11K_SKB_RXCB(skb)->paddr, paddr);
+ 		return NULL;
+ 	}
+-	if (skb)
++	if (skb) {
+ 		idr_remove(&rr->bufs_idr, buf_id);
++		/* under the lock, as every table write: see ath11k_nss_rx_alloc */
++		ath11k_nss_buftab_clr_ex(ab, mac_id, buf_id, true);
++	}
+ 	spin_unlock_bh(&rr->idr_lock);
+ 	if (!skb) {
+ 		static unsigned long _mt;
+@@ -2127,7 +2130,6 @@ static struct sk_buff *ath11k_nss_take_r
+ 				    cookie, buf_id, mac_id);
+ 		return NULL;
+ 	}
+-	ath11k_nss_buftab_clr_ex(ab, mac_id, buf_id, true);
+ 	*mac_out = (int)mac_id;
+ 	*buf_id_out = buf_id;
+ 	return skb;
+@@ -2584,17 +2586,24 @@ int ath11k_nss_rx_alloc(int slot, int ma
+ 		dev_kfree_skb_any(skb);
+ 		return -EIO;
+ 	}
++	ATH11K_SKB_RXCB(skb)->paddr = paddr;	/* before the idr publishes it: lookups compare it */
+ 	spin_lock_bh(&rr->idr_lock);
+ 	buf_id = idr_alloc(&rr->bufs_idr, skb, 1, ATH11K_NSS_BUF_ID_END, GFP_ATOMIC);
++	/*
++	 * The firmware re-posts it by its cookie: the table must hold the fresh address. Written
++	 * under the lock that owns buf_id, as the native refill does: a take of the id's previous
++	 * buffer on another CPU marks the word host-owned after its idr_remove, and outside the
++	 * lock that mark can land after this stamp -- the firmware then refuses the new buffer at
++	 * its first reap and it is lost from the ring, id and all.
++	 */
++	if (buf_id > 0)
++		ath11k_nss_buftab_set(ab, mac, buf_id, paddr);
+ 	spin_unlock_bh(&rr->idr_lock);
+ 	if (buf_id <= 0) {
+ 		dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
+ 		dev_kfree_skb_any(skb);
+ 		return -ENOSPC;
+ 	}
+-	ATH11K_SKB_RXCB(skb)->paddr = paddr;
+-	/* the firmware re-posts it by its cookie: the table must hold the fresh address */
+-	ath11k_nss_buftab_set(ab, mac, buf_id, paddr);
+ 	cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac) |
+ 		 FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, buf_id);
+ 	ath11k_hal_rx_buf_addr_info_set(&binfo, paddr, cookie,
+@@ -2637,6 +2646,7 @@ int ath11k_nss_rx_reclaim(int slot, u32
+ 		return skb ? -ESTALE : -ENOENT;
+ 	}
+ 	idr_remove(&rr->bufs_idr, buf_id);
++	ath11k_nss_buftab_clr_ex(ab, mac, buf_id, true);
+ 	spin_unlock_bh(&rr->idr_lock);
+ 	dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
+ 	dev_kfree_skb_any(skb);
+@@ -2771,14 +2781,15 @@ struct sk_buff *ath11k_nss_rbr_take(stru
+ 
+ 	/* NAPI context, the only consumer of this error ring: the buffer is still there */
+ 	spin_lock_bh(&rr->idr_lock);
+-	if (idr_find(&rr->bufs_idr, buf_id) == skb)
++	if (idr_find(&rr->bufs_idr, buf_id) == skb) {
+ 		idr_remove(&rr->bufs_idr, buf_id);
+-	else
++		ath11k_nss_buftab_clr_ex(ab, mac_id, buf_id, true);
++	} else {
+ 		skb = NULL;
++	}
+ 	spin_unlock_bh(&rr->idr_lock);
+ 	if (!skb)
+ 		return NULL;
+-	ath11k_nss_buftab_clr_ex(ab, mac_id, buf_id, true);
+ 	atomic_inc(&ab->nss_stats[ATH11K_NSS_STAT_NULLQ]);
+ 	return skb;
+ }

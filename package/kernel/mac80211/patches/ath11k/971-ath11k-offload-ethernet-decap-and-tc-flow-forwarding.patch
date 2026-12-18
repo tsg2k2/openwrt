@@ -1,0 +1,163 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: ethernet decap for an offloaded device, and tc flow offload forwarded to a handler
+
+The offload engine forwards 802.3 frames, and the decap mode is latched
+at registration, so a device the device tree marks for the engine
+(qcom,nss-offload, the same node the engine's lanes name) defaults to
+ethernet decap, per device and whether or not the engine's driver has
+loaded yet; every other device keeps native wifi. frame_mode gains the
+value 3 (the default, "per device"); 0, 1 and 2 still force one mode for
+all.
+
+mac80211 passes a vif's ndo_setup_tc TC_SETUP_FT to the driver's
+.net_setup_tc. Forward it to a flow-block handler a flow-offload driver
+registers (qca_ppe on qualcommax), so a vif's flows can be offloaded to
+the PPE. SRCU covers a call against the handler's unregister. Built
+unconditionally: the handler offloads a vif's flows with or without the
+NSS engine, so it does not depend on CONFIG_ATH11K_NSS_OFFLOAD.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
+index d18a082..db9ae90 100644
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -30,10 +30,15 @@ module_param_named(crypto_mode, ath11k_crypto_mode, uint, 0644);
+ MODULE_PARM_DESC(crypto_mode, "crypto mode: 0-hardware, 1-software");
+ 
+ /* frame mode values are mapped as per enum ath11k_hw_txrx_mode */
+-unsigned int ath11k_frame_mode = ATH11K_HW_TXRX_NATIVE_WIFI;
++/*
++ * The default is per device (ATH11K_HW_TXRX_AUTO): ethernet decap for a device the device tree
++ * marks for an offload engine (qcom,nss-offload), which forwards 802.3 frames and latches the mode
++ * at registration, native wifi for every other. frame_mode=0/1/2 forces one mode for all.
++ */
++unsigned int ath11k_frame_mode = ATH11K_HW_TXRX_AUTO;
+ module_param_named(frame_mode, ath11k_frame_mode, uint, 0644);
+ MODULE_PARM_DESC(frame_mode,
+-		 "Datapath frame mode (0: raw, 1: native wifi (default), 2: ethernet)");
++		 "Datapath frame mode (0: raw, 1: native wifi, 2: ethernet, 3: per device (default): ethernet for a device the DT marks for the NSS offload, native wifi otherwise)");
+ 
+ bool ath11k_ftm_mode;
+ module_param_named(ftm_mode, ath11k_ftm_mode, bool, 0444);
+@@ -2439,7 +2444,7 @@ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
+ 		goto err_firmware_stop;
+ 	}
+ 
+-	if (ath11k_frame_mode == ATH11K_HW_TXRX_RAW)
++	if (ath11k_frame_mode_of(ab) == ATH11K_HW_TXRX_RAW)
+ 		set_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags);
+ 
+ 	mutex_lock(&ab->core_lock);
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index 0cbf710..fde7230 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1459,4 +1459,14 @@ static inline bool ath11k_nss_dt_served(struct ath11k_base *ab)
+ 	return ab->dev->of_node && of_property_read_bool(ab->dev->of_node, "qcom,nss-offload");
+ }
+ 
++/* frame_mode's per-device default: the engine forwards 802.3 frames, and the decap mode is
++ * latched at registration, so a served device is ethernet from boot */
++#define ATH11K_HW_TXRX_AUTO	3u
++static inline unsigned int ath11k_frame_mode_of(struct ath11k_base *ab)
++{
++	if (ath11k_frame_mode != ATH11K_HW_TXRX_AUTO)
++		return ath11k_frame_mode;
++	return ath11k_nss_dt_served(ab) ? ATH11K_HW_TXRX_ETHERNET : ATH11K_HW_TXRX_NATIVE_WIFI;
++}
++
+ #endif /* _CORE_H_ */
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index 2bfc16a..d4d3c42 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <net/mac80211.h>
++#include <net/pkt_cls.h>
++#include <linux/srcu.h>
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
+ #include <linux/bitfield.h>
+@@ -6996,7 +6998,7 @@ static void ath11k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
+ 	int ret;
+ 
+ 	param_id = WMI_VDEV_PARAM_TX_ENCAP_TYPE;
+-	if (ath11k_frame_mode != ATH11K_HW_TXRX_ETHERNET ||
++	if (ath11k_frame_mode_of(ab) != ATH11K_HW_TXRX_ETHERNET ||
+ 	    (vif->type != NL80211_IFTYPE_STATION &&
+ 	     vif->type != NL80211_IFTYPE_AP))
+ 		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
+@@ -10211,9 +10213,63 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+ 	return ret;
+ }
+ 
++/*
++ * mac80211 forwards a vif's ndo_setup_tc TC_SETUP_FT to .net_setup_tc: hand it to a registered
++ * flow-block handler (qca_ppe), so the vif's flows can be offloaded. Independent of the NSS
++ * offload option: the handler offloads a vif's flows to the PPE with or without the engine. The
++ * prototype is shared with the registrant through <linux/ath11k_wifi_ft.h> where the kernel
++ * ships it, so both sides are checked against one declaration; elsewhere nothing registers and
++ * a local one is enough.
++ */
++#if __has_include(<linux/ath11k_wifi_ft.h>)
++#include <linux/ath11k_wifi_ft.h>
++#else
++typedef int (*ath11k_wifi_ft_cb_t)(struct net_device *, struct flow_block_offload *);
++int ath11k_wifi_ft_setup_cb_register(ath11k_wifi_ft_cb_t cb);
++#endif
++
++static ath11k_wifi_ft_cb_t ath11k_wifi_ft_cb;
++
++/* SRCU guards a call into the handler against unregister: a caller that
++ * already latched the pointer must finish before the registrant frees the
++ * handler. The registrant holds no reference on ath11k between calls. SRCU
++ * (not plain RCU) because the flowtable handler may sleep; unregister drains
++ * in-flight callers via synchronize_srcu().
++ */
++DEFINE_STATIC_SRCU(ath11k_wifi_ft_srcu);
++
++int ath11k_wifi_ft_setup_cb_register(ath11k_wifi_ft_cb_t cb)
++{
++	WRITE_ONCE(ath11k_wifi_ft_cb, cb);
++	if (!cb)
++		synchronize_srcu(&ath11k_wifi_ft_srcu);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ath11k_wifi_ft_setup_cb_register);
++
++static int ath11k_mac_op_net_setup_tc(struct ieee80211_hw *hw,
++				      struct ieee80211_vif *vif,
++				      struct net_device *dev,
++				      enum tc_setup_type type,
++				      void *type_data)
++{
++	ath11k_wifi_ft_cb_t cb;
++	int idx, ret;
++
++	if (type != TC_SETUP_FT)
++		return -EOPNOTSUPP;
++
++	idx = srcu_read_lock(&ath11k_wifi_ft_srcu);
++	cb = READ_ONCE(ath11k_wifi_ft_cb);
++	ret = cb ? cb(dev, type_data) : -EOPNOTSUPP;
++	srcu_read_unlock(&ath11k_wifi_ft_srcu, idx);
++	return ret;
++}
++
+ static const struct ieee80211_ops ath11k_ops = {
+ 	.tx				= ath11k_mac_op_tx,
+ 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
++	.net_setup_tc			= ath11k_mac_op_net_setup_tc,
+ 	.start                          = ath11k_mac_op_start,
+ 	.stop                           = ath11k_mac_op_stop,
+ 	.reconfig_complete              = ath11k_mac_op_reconfig_complete,
+@@ -10655,7 +10711,7 @@ static int __ath11k_mac_register(struct ath11k *ar)
+ 	ieee80211_hw_set(ar->hw, SUPPORTS_TX_FRAG);
+ 	ieee80211_hw_set(ar->hw, REPORTS_LOW_ACK);
+ 
+-	if (ath11k_frame_mode == ATH11K_HW_TXRX_ETHERNET) {
++	if (ath11k_frame_mode_of(ar->ab) == ATH11K_HW_TXRX_ETHERNET) {
+ 		ieee80211_hw_set(ar->hw, SUPPORTS_TX_ENCAP_OFFLOAD);
+ 		ieee80211_hw_set(ar->hw, SUPPORTS_RX_DECAP_OFFLOAD);
+ 	}
