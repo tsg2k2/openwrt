@@ -1,0 +1,38 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# SSH listens on the LAN only.  dropbear's default is every interface, so
+# the WAN firewall zone was the only thing between the internet and a root
+# login that has no password until the user sets one.  Binding to the lan
+# interface adds a second barrier; LAN clients, Wi-Fi and WireGuard users
+# (who reach the router's LAN address) are unaffected.
+#
+# Left alone: a dropbear instance that already names an interface, and any
+# setup whose firewall accepts port 22 from the WAN zone (the user exposed
+# SSH on purpose).  Done once (dropbear.@dropbear[0].lan_default marks it),
+# so clearing Interface later is kept.
+case "$board" in
+verizon,cr1000a)
+	[ -n "$(uci -q get dropbear.@dropbear[0].lan_default)" ] && exit 0
+	uci -q get dropbear.@dropbear[0] >/dev/null || exit 0
+
+	wan_ssh=
+	for r in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)=rule$/\1/p"); do
+		[ "$(uci -q get firewall.$r.src)" = wan ] || continue
+		[ "$(uci -q get firewall.$r.target)" = ACCEPT ] || continue
+		[ "$(uci -q get firewall.$r.enabled)" = 0 ] && continue
+		case " $(uci -q get firewall.$r.dest_port | tr ',:-' '   ') " in
+		*" 22 "*) wan_ssh=1 ;;
+		esac
+	done
+
+	if [ -z "$wan_ssh" ] && [ -z "$(uci -q get dropbear.@dropbear[0].Interface)" ]; then
+		uci set dropbear.@dropbear[0].Interface=lan
+	fi
+	uci set dropbear.@dropbear[0].lan_default=1
+	uci commit dropbear
+	;;
+esac
+
+exit 0

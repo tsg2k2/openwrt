@@ -1,0 +1,20 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# The collectd sensors plugin (off by default) names a value after its chip
+# and input. The 2.4 and 5 GHz radios are one chip to libsensors, both with
+# temp1, so their two temperatures would land in one graph and every second
+# update would be refused. Name the values by their hwmon label instead
+# ("2.4 GHz", "5 GHz", "lan1", ...). Only when the option is unset, so a
+# user's choice is kept.
+case "$board" in
+verizon,cr1000a)
+	uci -q get luci_statistics.collectd_sensors > /dev/null || exit 0
+	[ -n "$(uci -q get luci_statistics.collectd_sensors.UseLabels)" ] && exit 0
+	uci -q set luci_statistics.collectd_sensors.UseLabels=1
+	uci -q commit luci_statistics
+	;;
+esac
+
+exit 0
