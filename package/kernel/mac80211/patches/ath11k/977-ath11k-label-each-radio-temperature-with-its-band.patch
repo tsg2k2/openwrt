@@ -1,0 +1,163 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: wifi: ath11k: label each radio's temperature with its band
+
+Every ath11k radio registers a hwmon device named "ath11k_hwmon", so on
+a board with several radios sensors(1) shows identical entries that
+cannot be told apart. Move the sensor to the hwmon_chip_info interface
+and add temp1_label with the bands the radio registered, such as
+"5 GHz" or "2.4 GHz/5 GHz".
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/thermal.c
++++ b/drivers/net/wireless/ath/ath11k/thermal.c
+@@ -8,7 +8,6 @@
+ #include <linux/sysfs.h>
+ #include <linux/thermal.h>
+ #include <linux/hwmon.h>
+-#include <linux/hwmon-sysfs.h>
+ #include "core.h"
+ #include "debug.h"
+ 
+@@ -60,11 +59,8 @@
+ 	.set_cur_state = ath11k_thermal_set_cur_throttle_state,
+ };
+ 
+-static ssize_t ath11k_thermal_show_temp(struct device *dev,
+-					struct device_attribute *attr,
+-					char *buf)
++static int ath11k_thermal_get_temp(struct ath11k *ar, long *val)
+ {
+-	struct ath11k *ar = dev_get_drvdata(dev);
+ 	int ret, temperature;
+ 	unsigned long time_left;
+ 
+@@ -100,8 +96,9 @@
+ 	temperature = ar->thermal.temperature;
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+-	/* display in millidegree Celsius */
+-	ret = sysfs_emit(buf, "%d\n", temperature * 1000);
++	/* millidegree Celsius */
++	*val = temperature * 1000;
++	ret = 0;
+ out:
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret;
+@@ -115,14 +112,83 @@
+ 	complete(&ar->thermal.wmi_sync);
+ }
+ 
+-static SENSOR_DEVICE_ATTR(temp1_input, 0444, ath11k_thermal_show_temp,
+-			  NULL, 0);
++static umode_t ath11k_hwmon_is_visible(const void *data,
++				       enum hwmon_sensor_types type,
++				       u32 attr, int channel)
++{
++	const struct ath11k *ar = data;
++
++	switch (attr) {
++	case hwmon_temp_input:
++		return 0444;
++	case hwmon_temp_label:
++		return ar->thermal.label[0] ? 0444 : 0;
++	default:
++		return 0;
++	}
++}
++
++static int ath11k_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			     u32 attr, int channel, long *val)
++{
++	if (attr != hwmon_temp_input)
++		return -EOPNOTSUPP;
++
++	return ath11k_thermal_get_temp(dev_get_drvdata(dev), val);
++}
++
++static int ath11k_hwmon_read_string(struct device *dev,
++				    enum hwmon_sensor_types type,
++				    u32 attr, int channel, const char **str)
++{
++	struct ath11k *ar = dev_get_drvdata(dev);
++
++	if (attr != hwmon_temp_label)
++		return -EOPNOTSUPP;
++
++	*str = ar->thermal.label;
++	return 0;
++}
++
++static const struct hwmon_ops ath11k_hwmon_ops = {
++	.is_visible = ath11k_hwmon_is_visible,
++	.read = ath11k_hwmon_read,
++	.read_string = ath11k_hwmon_read_string,
++};
+ 
+-static struct attribute *ath11k_hwmon_attrs[] = {
+-	&sensor_dev_attr_temp1_input.dev_attr.attr,
+-	NULL,
++static const struct hwmon_channel_info * const ath11k_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
++	NULL
+ };
+-ATTRIBUTE_GROUPS(ath11k_hwmon);
++
++static const struct hwmon_chip_info ath11k_hwmon_chip_info = {
++	.ops = &ath11k_hwmon_ops,
++	.info = ath11k_hwmon_info,
++};
++
++/* Every radio registers the same hwmon name; the label tells them apart
++ * by the bands the radio registered with mac80211.
++ */
++static void ath11k_thermal_set_label(struct ath11k *ar)
++{
++	static const char * const names[NUM_NL80211_BANDS] = {
++		[NL80211_BAND_2GHZ] = "2.4 GHz",
++		[NL80211_BAND_5GHZ] = "5 GHz",
++		[NL80211_BAND_6GHZ] = "6 GHz",
++	};
++	struct wiphy *wiphy = ar->hw->wiphy;
++	char *label = ar->thermal.label;
++	size_t size = sizeof(ar->thermal.label);
++	int band, len = 0;
++
++	label[0] = '\0';
++	for (band = 0; band < NUM_NL80211_BANDS; band++) {
++		if (!names[band] || !wiphy->bands[band])
++			continue;
++		len += scnprintf(label + len, size - len, "%s%s",
++				 len ? "/" : "", names[band]);
++	}
++}
+ 
+ int ath11k_thermal_set_throttling(struct ath11k *ar, u32 throttle_state)
+ {
+@@ -194,9 +260,11 @@
+ 		if (!IS_REACHABLE(CONFIG_HWMON))
+ 			return 0;
+ 
+-		hwmon_dev = devm_hwmon_device_register_with_groups(&ar->hw->wiphy->dev,
+-								   "ath11k_hwmon", ar,
+-								   ath11k_hwmon_groups);
++		ath11k_thermal_set_label(ar);
++		hwmon_dev = devm_hwmon_device_register_with_info(&ar->hw->wiphy->dev,
++								 "ath11k_hwmon", ar,
++								 &ath11k_hwmon_chip_info,
++								 NULL);
+ 		if (IS_ERR(hwmon_dev)) {
+ 			ath11k_err(ar->ab, "failed to register hwmon device: %ld\n",
+ 				   PTR_ERR(hwmon_dev));
+--- a/drivers/net/wireless/ath/ath11k/thermal.h
++++ b/drivers/net/wireless/ath/ath11k/thermal.h
+@@ -24,6 +24,9 @@
+ 	 * protected by data_lock
+ 	 */
+ 	int temperature;
++
++	/* hwmon temp1_label: the bands the radio serves, "5 GHz" */
++	char label[24];
+ };
+ 
+ #if IS_REACHABLE(CPTCFG_ATH11K_THERMAL)

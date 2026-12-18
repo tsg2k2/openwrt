@@ -1,0 +1,54 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: disconnect the stations of an AP after a firmware restart
+
+After a firmware restart mac80211 adds an AP interface's stations back
+with their keys, but the firmware they come back to starts over. Its
+transmit packet numbers run from zero, and a station drops every frame
+as a replay until they pass the last number it saw: a few lost pings
+after light traffic, for good after gigabytes. Its block ack sessions
+are gone too, while the station still holds its side of them, and
+traffic that does get through runs unaggregated (an IPQ8074 AP went from
+1.6 Gbit/s to 20-30 Mbit/s down and 150 up, until the station associated
+again).
+
+A station interface is already disconnected for this reason on hardware
+that numbers frames in firmware. For an AP, have each station
+disconnected the way a firmware kickout does (ieee80211_report_low_ack),
+so that it associates afresh, with new keys and sessions.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -9416,6 +9416,23 @@
+ 	return ret;
+ }
+ 
++/* The stations of an AP interface outlive a firmware restart in mac80211, with their
++ * keys, but the firmware they come back to starts over: its transmit packet numbers
++ * run from zero, which a station drops as replays until they pass the last one it
++ * saw, and its block ack sessions are gone while the station still holds its side.
++ * Have them disconnected, as a firmware kickout does, so they associate afresh.
++ */
++static void ath11k_mac_restart_kick_sta(void *data, struct ieee80211_sta *sta)
++{
++	struct ath11k_sta *arsta = ath11k_sta_to_arsta(sta);
++	struct ath11k *ar = data;
++
++	if (arsta->arvif->ar != ar || arsta->arvif->vdev_type != WMI_VDEV_TYPE_AP)
++		return;
++
++	ieee80211_report_low_ack(sta, 10);
++}
++
+ static void
+ ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
+ 				enum ieee80211_reconfig_type reconfig_type)
+@@ -9461,6 +9478,7 @@
+ 					ieee80211_hw_restart_disconnect(arvif->vif);
+ 			}
+ 		}
++		ieee80211_iterate_stations_atomic(ar->hw, ath11k_mac_restart_kick_sta, ar);
+ 	}
+ 
+ 	mutex_unlock(&ar->conf_mutex);

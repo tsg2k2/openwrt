@@ -1,0 +1,113 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: wifi: ath11k: let the device tree throttle a radio and read its sensor
+
+ath11k registers its cooling device (the firmware's TX duty cycle)
+without a device node, so a thermal zone's cooling map cannot point at
+it and nothing throttles a hot radio unless userspace writes cur_state.
+Register it with the device's node. Every radio of the device shares the
+node, so one map throttles all of them.
+
+A device whose node has #thermal-sensor-cells also registers each radio
+as a thermal sensor (id = the radio's index), read through the same WMI
+temperature request as hwmon. A PCIe card such as the QCN9074 has no SoC
+TSENS sensor, so this is the only way to give it a zone. While the radio
+is down the read returns -EAGAIN and the zone keeps its last reading.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/thermal.h
++++ b/drivers/net/wireless/ath/ath11k/thermal.h
+@@ -16,6 +16,7 @@
+ 
+ struct ath11k_thermal {
+ 	struct thermal_cooling_device *cdev;
++	struct thermal_zone_device *tz;	/* the radio as a sensor; or NULL */
+ 	struct completion wmi_sync;
+ 
+ 	/* protected by conf_mutex */
+--- a/drivers/net/wireless/ath/ath11k/thermal.c
++++ b/drivers/net/wireless/ath/ath11k/thermal.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/device.h>
+ #include <linux/sysfs.h>
++#include <linux/of.h>
+ #include <linux/thermal.h>
+ #include <linux/hwmon.h>
+ #include "core.h"
+@@ -112,6 +113,29 @@
+ 	complete(&ar->thermal.wmi_sync);
+ }
+ 
++/* A thermal zone in the device tree can read the radio's own sensor. Its
++ * firmware answers only while the radio is up; until then the zone keeps
++ * its last reading.
++ */
++static int ath11k_thermal_tz_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	long val;
++	int ret;
++
++	ret = ath11k_thermal_get_temp(thermal_zone_device_priv(tz), &val);
++	if (ret == -ENETDOWN || ret == -ESHUTDOWN)
++		return -EAGAIN;
++	if (ret)
++		return ret;
++
++	*temp = val;
++	return 0;
++}
++
++static const struct thermal_zone_device_ops ath11k_thermal_tz_ops = {
++	.get_temp = ath11k_thermal_tz_get_temp,
++};
++
+ static umode_t ath11k_hwmon_is_visible(const void *data,
+ 				       enum hwmon_sensor_types type,
+ 				       u32 attr, int channel)
+@@ -238,8 +262,12 @@
+ 		if (!ar)
+ 			continue;
+ 
+-		cdev = thermal_cooling_device_register("ath11k_thermal", ar,
+-						       &ath11k_thermal_ops);
++		/* with the device's node, so that a thermal zone's cooling map
++		 * can throttle the radio; every radio of the device shares it
++		 */
++		cdev = thermal_of_cooling_device_register(ab->dev->of_node,
++							  "ath11k_thermal", ar,
++							  &ath11k_thermal_ops);
+ 
+ 		if (IS_ERR(cdev)) {
+ 			ath11k_err(ab, "failed to setup thermal device result: %ld\n",
+@@ -250,6 +278,19 @@
+ 
+ 		ar->thermal.cdev = cdev;
+ 
++		/* sensor id = the radio's index on the device */
++		if (of_property_present(ab->dev->of_node, "#thermal-sensor-cells")) {
++			struct thermal_zone_device *tz;
++
++			tz = devm_thermal_of_zone_register(ab->dev, i, ar,
++							   &ath11k_thermal_tz_ops);
++			if (IS_ERR(tz))
++				ath11k_warn(ab, "no thermal zone for radio %d: %ld\n",
++					    i, PTR_ERR(tz));
++			else
++				ar->thermal.tz = tz;
++		}
++
+ 		ret = sysfs_create_link(&ar->hw->wiphy->dev.kobj, &cdev->device.kobj,
+ 					"cooling_device");
+ 		if (ret) {
+@@ -292,6 +333,10 @@
+ 		if (!ar)
+ 			continue;
+ 
++		if (ar->thermal.tz) {
++			devm_thermal_of_zone_unregister(ab->dev, ar->thermal.tz);
++			ar->thermal.tz = NULL;
++		}
+ 		sysfs_remove_link(&ar->hw->wiphy->dev.kobj, "cooling_device");
+ 		thermal_cooling_device_unregister(ar->thermal.cdev);
+ 	}
