@@ -1,0 +1,161 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: aquantia: AQR113C reports twisted pair modes and useful counters
+
+The PMA of the AQR113C lists the backplane modes of its system side
+(1000BASE-KX, 10GBASE-KX4 and 10GBASE-KR) among its abilities, so they
+showed up as supported and advertised link and EEE modes of an RJ45
+port, and the port type was missing. Drop them and set TP.
+
+The SGMII frame counters count only on an SGMII system interface and
+read 0 on USXGMII; leave them out there. The count of LDPC frames
+corrected in one iteration counts nearly every good frame, so its 32
+saturating bits fill in about 23 minutes at 10G between two reads and
+the total is wrong; drop it.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/aquantia/aquantia.h
++++ b/drivers/net/phy/aquantia/aquantia.h
+@@ -246,7 +246,7 @@
+ };
+ 
+ /* line-side counters the AQR113C keeps, cleared when read */
+-#define AQR_LINE_STAT_SZ	6
++#define AQR_LINE_STAT_SZ	5
+ 
+ struct aqr107_priv {
+ 	u64 sgmii_stats[AQR107_SGMII_STAT_SZ];
+@@ -255,6 +255,8 @@
+ 	unsigned long leds_active_low;
+ 	unsigned long leds_active_high;
+ 	bool wait_on_global_cfg;
++	/* no SGMII system interface: its frame counters stay at 0 */
++	bool no_sgmii_stats;
+ 	struct aqr_global_syscfg global_cfg[AQR_NUM_GLOBAL_CFG];
+ };
+ 
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -1440,7 +1440,6 @@
+ 	{ "line_crc8_errors",		0xe810, 6 },
+ 	{ "line_rs_corrected",		0xe816, 16 },
+ 	{ "line_ldpc_uncorrected",	0xe820, 16 },
+-	{ "line_ldpc_corrected_1iter",	0xe840, 16 },
+ 	/* from 1.93, see aqr113c_get_stats */
+ 	{ "fast_retrain_local",		0, 0 },
+ 	{ "fast_retrain_partner",	0, 0 },
+@@ -1453,16 +1452,33 @@
+ 	"snr_min_margin_c_raw", "snr_min_margin_d_raw",
+ };
+ 
++/* the counters read from LSW/MSW register pairs, ahead of the retrain counts */
++#define AQR_LINE_STAT_REGS	3
++
++/* The SGMII frame counters count only on an SGMII system interface; on
++ * USXGMII they stay at 0, so they are left out.  config_init decides this
++ * once, before the PHY is attached, so the count never changes under
++ * "ethtool --phy-statistics".
++ */
++static int aqr113c_sgmii_stat_sz(struct phy_device *phydev)
++{
++	struct aqr107_priv *priv = phydev->priv;
++
++	return priv->no_sgmii_stats ? 0 : AQR107_SGMII_STAT_SZ;
++}
++
+ static int aqr113c_get_sset_count(struct phy_device *phydev)
+ {
+-	return AQR107_SGMII_STAT_SZ + AQR_LINE_STAT_SZ + ARRAY_SIZE(aqr_snr_stats);
++	return aqr113c_sgmii_stat_sz(phydev) + AQR_LINE_STAT_SZ +
++	       ARRAY_SIZE(aqr_snr_stats);
+ }
+ 
+ static void aqr113c_get_strings(struct phy_device *phydev, u8 *data)
+ {
+-	int i, n = AQR107_SGMII_STAT_SZ;
++	int i, n = aqr113c_sgmii_stat_sz(phydev);
+ 
+-	aqr107_get_strings(phydev, data);
++	if (n)
++		aqr107_get_strings(phydev, data);
+ 
+ 	for (i = 0; i < AQR_LINE_STAT_SZ; i++)
+ 		strscpy(data + (n + i) * ETH_GSTRING_LEN, aqr_line_stats[i].name,
+@@ -1482,11 +1498,12 @@
+ 			      struct ethtool_stats *stats, u64 *data)
+ {
+ 	struct aqr107_priv *priv = phydev->priv;
+-	int i, lsw, msw, n = AQR107_SGMII_STAT_SZ;
++	int i, lsw, msw, n = aqr113c_sgmii_stat_sz(phydev);
+ 
+-	aqr107_get_stats(phydev, stats, data);
++	if (n)
++		aqr107_get_stats(phydev, stats, data);
+ 
+-	for (i = 0; i < 4; i++) {
++	for (i = 0; i < AQR_LINE_STAT_REGS; i++) {
+ 		const struct aqr_line_stat *st = &aqr_line_stats[i];
+ 
+ 		lsw = phy_read_mmd(phydev, MDIO_MMD_PCS, st->reg);
+@@ -1498,8 +1515,10 @@
+ 
+ 	lsw = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PMA_10GBT_FAST_RETRAIN);
+ 	if (lsw >= 0) {
+-		priv->line_stats[4] += FIELD_GET(MDIO_PMA_10GBT_FAST_RETRAIN_LD, lsw);
+-		priv->line_stats[5] += FIELD_GET(MDIO_PMA_10GBT_FAST_RETRAIN_LP, lsw);
++		priv->line_stats[AQR_LINE_STAT_REGS] +=
++			FIELD_GET(MDIO_PMA_10GBT_FAST_RETRAIN_LD, lsw);
++		priv->line_stats[AQR_LINE_STAT_REGS + 1] +=
++			FIELD_GET(MDIO_PMA_10GBT_FAST_RETRAIN_LP, lsw);
+ 	}
+ 
+ 	for (i = 0; i < AQR_LINE_STAT_SZ; i++)
+@@ -1661,10 +1680,40 @@
+ 			     AQR_TEMP_FAIL_C * 256);
+ }
+ 
++/* The PMA lists the backplane modes of its system side (1000BASE-KX,
++ * 10GBASE-KX4, 10GBASE-KR) among its abilities, for the link and for EEE.
++ * The line side is twisted pair only.
++ */
++static int aqr113c_get_features(struct phy_device *phydev)
++{
++	static const int backplane[] = {
++		ETHTOOL_LINK_MODE_1000baseKX_Full_BIT,
++		ETHTOOL_LINK_MODE_10000baseKX4_Full_BIT,
++		ETHTOOL_LINK_MODE_10000baseKR_Full_BIT,
++	};
++	int i, ret;
++
++	ret = genphy_c45_pma_read_abilities(phydev);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(backplane); i++) {
++		linkmode_clear_bit(backplane[i], phydev->supported);
++		linkmode_clear_bit(backplane[i], phydev->supported_eee);
++	}
++	linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT, phydev->supported);
++
++	return 0;
++}
++
+ static int aqr113c_config_init(struct phy_device *phydev)
+ {
++	struct aqr107_priv *priv = phydev->priv;
+ 	int ret;
+ 
++	if (phydev->interface != PHY_INTERFACE_MODE_SGMII)
++		priv->no_sgmii_stats = true;
++
+ 	/* MDI-X is settable (aqr_set_mdix); say so, keeping a forced setting
+ 	 * when config_init runs again after a reset
+ 	 */
+@@ -2055,6 +2104,7 @@
+ 	.name           = "Aquantia AQR113C",
+ 	.flags          = PHY_POLL_CABLE_TEST,
+ 	.probe          = aqr107_probe,
++	.get_features   = aqr113c_get_features,
+ 	.get_rate_matching = aqr_gen2_get_rate_matching,
+ 	.config_init    = aqr113c_config_init,
+ 	.config_aneg    = aqr_config_aneg,

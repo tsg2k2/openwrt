@@ -1,0 +1,133 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: aquantia: PHY-controlled EEE and smart power down
+
+The AQR113C can drive LPI on the line by itself: after an idle timeout it
+enters LPI and buffers in its MACsec block whatever the MAC sends while
+the line wakes, so the system interface never sees EEE.  Select that
+mode once EEE is negotiated with transmit LPI on.  The firmware resets
+it at every link-up, so do it from link_change_notify.  Without it the
+PHY never sends LPI: on hardware the line only ever received LPI (3.1
+TX LPI received stayed clear), and a MAC without LPI, such as the
+XGMAC behind USXGMII, could not have EEE at all.
+
+Offer smart power down, the PHY's sleep while the link is down, as the
+EDPD tunable, with the periodic pulse that keeps two sleeping PHYs from
+missing each other.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/aquantia/aquantia.h
++++ b/drivers/net/phy/aquantia/aquantia.h
+@@ -66,6 +66,23 @@
+ #define VEND1_GLOBAL_CFG_RATE_ADAPT_PAUSE	2
+ #define VEND1_GLOBAL_CFG_EEE_EN			BIT(9)
+ 
++/* The MACsec block, which VEND1_GLOBAL_CFG_EEE_EN routes the data path
++ * through, sets who drives LPI on the line: 1 = the MAC's LPI, 2 = the PHY
++ * itself after an idle timeout, buffering what the MAC sends meanwhile.
++ * The firmware clears it at every link-up.
++ */
++#define VEND1_SEC_EGRESS_CTRL2			0x4001
++#define VEND1_SEC_EGRESS_CTRL2_EEE_MODE		GENMASK(10, 8)
++#define VEND1_SEC_EEE_MODE_PHY			2
++
++/* Smart power down: while the link is down the PHY sleeps and sends a
++ * pulse now and then, the deadlock-avoidance bit, so two sleeping PHYs
++ * still find each other.
++ */
++#define VEND1_GLOBAL_PWR_SAVE			0xc475
++#define VEND1_GLOBAL_PWR_SAVE_SPD		BIT(2)
++#define VEND1_GLOBAL_PWR_SAVE_SPD_PULSE		BIT(3)
++
+ /* Vendor specific 1, MDIO_MMD_VEND2 */
+ #define VEND1_GLOBAL_CONTROL2			0xc001
+ #define VEND1_GLOBAL_CONTROL2_UP_RUN_STALL_RST	BIT(15)
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -749,12 +749,44 @@
+ 			      MDIO_AN_VEND_PROV_DOWNSHIFT_MASK, val);
+ }
+ 
++static int aqr107_get_edpd(struct phy_device *phydev, u16 *data)
++{
++	int val;
++
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND1, VEND1_GLOBAL_PWR_SAVE);
++	if (val < 0)
++		return val;
++
++	*data = (val & VEND1_GLOBAL_PWR_SAVE_SPD) ?
++		ETHTOOL_PHY_EDPD_DFLT_TX_MSECS : ETHTOOL_PHY_EDPD_DISABLE;
++
++	return 0;
++}
++
++static int aqr107_set_edpd(struct phy_device *phydev, u16 edpd)
++{
++	u16 mask = VEND1_GLOBAL_PWR_SAVE_SPD | VEND1_GLOBAL_PWR_SAVE_SPD_PULSE;
++
++	switch (edpd) {
++	case ETHTOOL_PHY_EDPD_DFLT_TX_MSECS:
++		return phy_modify_mmd(phydev, MDIO_MMD_VEND1,
++				      VEND1_GLOBAL_PWR_SAVE, mask, mask);
++	case ETHTOOL_PHY_EDPD_DISABLE:
++		return phy_modify_mmd(phydev, MDIO_MMD_VEND1,
++				      VEND1_GLOBAL_PWR_SAVE, mask, 0);
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int aqr107_get_tunable(struct phy_device *phydev,
+ 			      struct ethtool_tunable *tuna, void *data)
+ {
+ 	switch (tuna->id) {
+ 	case ETHTOOL_PHY_DOWNSHIFT:
+ 		return aqr107_get_downshift(phydev, data);
++	case ETHTOOL_PHY_EDPD:
++		return aqr107_get_edpd(phydev, data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -766,6 +798,8 @@
+ 	switch (tuna->id) {
+ 	case ETHTOOL_PHY_DOWNSHIFT:
+ 		return aqr107_set_downshift(phydev, *(const u8 *)data);
++	case ETHTOOL_PHY_EDPD:
++		return aqr107_set_edpd(phydev, *(const u16 *)data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -1229,12 +1263,32 @@
+ 	return aqr_gen2_config_init(phydev);
+ }
+ 
++/* Let the PHY drive LPI on the line itself once EEE is negotiated, so EEE
++ * works whatever the MAC does: a MAC without LPI never idles the line,
++ * and on USXGMII LPI from the MAC is not passed on.  The firmware resets
++ * the mode at link-up, so set it after every one.
++ */
++static void aqr107_sync_eee_mode(struct phy_device *phydev)
++{
++	u16 mode = 0;
++
++	if (phydev->eee_active && phydev->eee_cfg.tx_lpi_enabled)
++		mode = VEND1_SEC_EEE_MODE_PHY;
++
++	phy_modify_mmd(phydev, MDIO_MMD_VEND1, VEND1_SEC_EGRESS_CTRL2,
++		       VEND1_SEC_EGRESS_CTRL2_EEE_MODE,
++		       FIELD_PREP(VEND1_SEC_EGRESS_CTRL2_EEE_MODE, mode));
++}
++
+ static void aqr107_link_change_notify(struct phy_device *phydev)
+ {
+ 	u8 fw_major, fw_minor;
+ 	bool downshift, short_reach, afr;
+ 	int mode, val;
+ 
++	if (phydev->state == PHY_RUNNING && phydev->link)
++		aqr107_sync_eee_mode(phydev);
++
+ 	if (phydev->state != PHY_RUNNING || phydev->autoneg == AUTONEG_DISABLE)
+ 		return;
+ 
