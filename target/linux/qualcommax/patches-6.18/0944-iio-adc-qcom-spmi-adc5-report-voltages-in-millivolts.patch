@@ -1,0 +1,33 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: iio: adc: qcom-spmi-adc5: report voltages in millivolts
+
+The hardware-calibrated scaling returns voltages in microvolts, and the
+driver hands that value to IIO as is, so in_voltage*_input reads
+3301389 for a 3.3 V rail where the IIO ABI specifies millivolts. Any
+in-kernel consumer, iio-hwmon among them, is off by a factor of 1000.
+
+Report voltages as a fraction of 1000, which is millivolts without
+losing the microvolt precision. Temperatures are already in millidegrees
+Celsius and are unchanged.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/iio/adc/qcom-spmi-adc5.c
++++ b/drivers/iio/adc/qcom-spmi-adc5.c
+@@ -457,6 +457,16 @@
+ 		if (ret)
+ 			return ret;
+ 
++		/*
++		 * The scaling gives voltages in microvolts; the IIO ABI
++		 * reports them in millivolts. Keep the precision as a
++		 * fraction.
++		 */
++		if (chan->type == IIO_VOLTAGE) {
++			*val2 = 1000;
++			return IIO_VAL_FRACTIONAL;
++		}
++
+ 		return IIO_VAL_INT;
+ 	default:
+ 		return -EINVAL;
