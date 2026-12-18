@@ -1,0 +1,124 @@
+#!/bin/sh
+# phy-thermal: a hot Ethernet PHY links one speed lower until it cools.
+#
+# Each port's PHY reports its temperature in hwmon, labelled with the port's
+# name, and its own warning point in temp1_max. At temp1_max - offset the
+# port stops advertising its top speed (10G -> 5G -> 2.5G -> 1G, never below
+# 1G); hysteresis degrees lower it gets one step back. One step per
+# 'hold' seconds at most. Each step renegotiates the link (a few seconds
+# without link). Configured in /etc/config/phy_thermal; off by default.
+
+. /lib/functions.sh
+
+STATE=/var/run/phy-thermal
+SPEEDS="10000 5000 2500 1000"
+
+log() { logger -t phy-thermal -p daemon.notice "$*"; }
+
+hwmon_of() {
+	local h
+	for h in /sys/class/hwmon/hwmon*; do
+		[ "$(cat "$h/temp1_label" 2>/dev/null)" = "$1" ] && { echo "$h"; return 0; }
+	done
+	return 1
+}
+
+# the speeds (>= 1G, fastest first) the port advertised when it was cool
+advertised() {
+	local modes s out=
+	modes=$(ethtool "$1" 2>/dev/null | sed -n '/Advertised link modes:/,/Advertised pause/p')
+	for s in $SPEEDS; do
+		case "$modes" in *"${s}baseT/Full"*) out="$out $s" ;; esac
+	done
+	echo $out
+}
+
+# advertise the speeds of $2 up to and including $3, the others of $2 off
+apply_cap() {
+	local dev=$1 speeds=$2 cap=$3 s args=
+	for s in $speeds; do
+		if [ "$s" -gt "$cap" ]; then args="$args ${s}baseT/Full off"
+		else args="$args ${s}baseT/Full on"; fi
+	done
+	ethtool -s "$dev" advertise $args 2>/dev/null
+}
+
+check_port() {
+	local cfg=$1 dev enabled h t max trip clear speeds cap n idx now last
+	config_get_bool enabled "$cfg" enabled 1
+	dev=$cfg
+	[ "$enabled" = 1 ] || { restore_port "$dev"; return; }
+	h=$(hwmon_of "$dev") || return
+	t=$(cat "$h/temp1_input" 2>/dev/null) || return
+	max=$(cat "$h/temp1_max" 2>/dev/null) || return
+	trip=$((max - OFFSET * 1000))
+	clear=$((trip - HYST * 1000))
+
+	[ -f "$STATE/$dev.speeds" ] || advertised "$dev" > "$STATE/$dev.speeds"
+	speeds=$(cat "$STATE/$dev.speeds")
+	n=$(echo $speeds | wc -w)
+	[ "$n" -gt 1 ] || return
+	idx=$(cat "$STATE/$dev.idx" 2>/dev/null || echo 0)
+	last=$(cat "$STATE/$dev.last" 2>/dev/null || echo 0)
+	now=$(cut -d. -f1 /proc/uptime)
+
+	if [ "$t" -ge "$trip" ] && [ "$idx" -lt $((n - 1)) ] && [ $((now - last)) -ge "$HOLD" ]; then
+		idx=$((idx + 1))
+	elif [ "$t" -le "$clear" ] && [ "$idx" -gt 0 ] && [ $((now - last)) -ge "$HOLD" ]; then
+		idx=$((idx - 1))
+	else
+		# held: put the cap back if something renegotiated it away
+		[ "$idx" -gt 0 ] || return
+		cap=$(echo $speeds | cut -d' ' -f$((idx + 1)))
+		case "$(advertised "$dev")" in
+			*"$(echo $speeds | cut -d' ' -f$idx)"*) apply_cap "$dev" "$speeds" "$cap" ;;
+		esac
+		return
+	fi
+
+	cap=$(echo $speeds | cut -d' ' -f$((idx + 1)))
+	apply_cap "$dev" "$speeds" "$cap"
+	echo "$idx" > "$STATE/$dev.idx"
+	echo "$now" > "$STATE/$dev.last"
+	if [ "$idx" -gt 0 ]; then
+		log "$dev PHY at $((t / 1000)) C (warning point $((max / 1000)) C): advertising up to ${cap} Mb/s"
+	else
+		log "$dev PHY back to $((t / 1000)) C: full speed again"
+	fi
+}
+
+restore_port() {
+	local dev=$1 speeds
+	[ -f "$STATE/$dev.speeds" ] || return
+	speeds=$(cat "$STATE/$dev.speeds")
+	if [ "$(cat "$STATE/$dev.idx" 2>/dev/null || echo 0)" -gt 0 ]; then
+		apply_cap "$dev" "$speeds" "${speeds%% *}"
+		log "$dev: watcher off, full speed again"
+	fi
+	rm -f "$STATE/$dev".*
+}
+
+restore_all() {
+	local f
+	for f in "$STATE"/*.speeds; do
+		[ -e "$f" ] || continue
+		f=${f##*/}
+		restore_port "${f%.speeds}"
+	done
+	exit 0
+}
+
+mkdir -p "$STATE"
+trap restore_all INT TERM
+
+while :; do
+	# read every round: a changed setting applies without a restart
+	config_load phy_thermal
+	config_get INTERVAL global interval 10
+	config_get OFFSET global offset 5
+	config_get HYST global hysteresis 10
+	config_get HOLD global hold 60
+	config_foreach check_port port
+	sleep "$INTERVAL" &
+	wait $!
+done

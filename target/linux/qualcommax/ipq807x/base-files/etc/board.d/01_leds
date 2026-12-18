@@ -51,6 +51,35 @@ redmi,ax6)
 tcl,linkhub-hh500v)
 	ucidef_set_led_wlan "wlan5g" "WiFi 5GHz" "blue:wlan" "phy0radio"
 	;;
+verizon,cr1000a)
+	# One physical front-panel lamp, three dies.  The mono view of the
+	# LP5562 channels (DTS led@0..2) lets each die take its own netdev
+	# trigger; the multicolor view of the same dies stays available for
+	# status scripts, but only ONE view should drive the lamp at a time.
+	#
+	# "lan" is dp5, the DSA conduit every wired LAN port funnels through,
+	# so green covers lan1/lan2/lan10g/moca without lighting on wifi->wan
+	# traffic.  "wan" is dp6, the 10G RJ45.
+	ucidef_set_led_netdev "wan" "WAN" "red:status" "wan" "link tx rx"
+	ucidef_set_led_netdev "lan" "LAN" "green:status" "lan" "link tx rx"
+	# All radios, not just one: the netdev trigger takes a set of devices
+	# (kernel patch 835), and "phy*-ap*" globs every AP interface on every
+	# phy -- 2.4/5/6 GHz, plus any extra BSS.  Members join as they are
+	# created, so it still works when wifi comes up long after boot.
+	# Use "phy*" instead if STA/mesh interfaces should blink it too.
+	ucidef_set_led_netdev "wlan" "WLAN" "blue:status" "phy*-ap*" "link tx rx"
+	# The jack LEDs, as the Verizon manual describes them: white for a
+	# gigabit link or faster, yellow below that, both blinking with
+	# traffic. The PHYs run them in hardware.
+	ucidef_set_led_netdev "lan1_white" "LAN1 white" "white:lan1" "lan1" "link_1000 link_2500 tx rx"
+	ucidef_set_led_netdev "lan1_yellow" "LAN1 yellow" "yellow:lan1" "lan1" "link_10 link_100 tx rx"
+	ucidef_set_led_netdev "lan2_white" "LAN2 white" "white:lan2" "lan2" "link_1000 link_2500 tx rx"
+	ucidef_set_led_netdev "lan2_yellow" "LAN2 yellow" "yellow:lan2" "lan2" "link_10 link_100 tx rx"
+	ucidef_set_led_netdev "lan10g_white" "LAN10G white" "white:lan10g" "lan10g" "link_1000 link_2500 link_5000 link_10000 tx rx"
+	ucidef_set_led_netdev "lan10g_yellow" "LAN10G yellow" "yellow:lan10g" "lan10g" "link_100 tx rx"
+	ucidef_set_led_netdev "wan_white" "WAN white" "white:wan" "wan" "link_1000 link_2500 link_5000 link_10000 tx rx"
+	ucidef_set_led_netdev "wan_yellow" "WAN yellow" "yellow:wan" "wan" "link_100 tx rx"
+	;;
 xiaomi,ax3600)
 	ucidef_set_led_netdev "wan-port-link" "WAN-PORT-LINK" "90000.mdio-1:01:green:wan" "wan" "tx rx link_10 link_100 link_1000"
 	ucidef_set_led_netdev "lan1-port-link" "LAN1-PORT-LINK" "90000.mdio-1:02:green:lan" "lan1" "tx rx link_10 link_100 link_1000"

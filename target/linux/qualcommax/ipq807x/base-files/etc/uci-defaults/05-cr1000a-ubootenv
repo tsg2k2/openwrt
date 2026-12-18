@@ -1,0 +1,14 @@
+#!/bin/sh
+# Builds before uboot-envtools knew this board left an empty
+# /etc/config/ubootenv, which sysupgrade keeps and which makes
+# 30_uboot-envtools exit early. Drop it so that script generates
+# /etc/fw_env.config for 0:APPSBLENV.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "verizon,cr1000a" ] || exit 0
+
+[ -f /etc/config/ubootenv ] && [ ! -s /etc/config/ubootenv ] && \
+	rm -f /etc/config/ubootenv
+
+exit 0

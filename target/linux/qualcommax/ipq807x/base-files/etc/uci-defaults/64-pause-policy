@@ -1,0 +1,52 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# Flow control (802.3x pause) policy for the Ethernet ports.
+#
+# WAN (the PPE's 10G port): pause stays OFF.  A pause frame stops ALL traffic
+# from the partner, not one flow: when the PPE's queue toward a Wi-Fi offload
+# lane filled, the router paused the whole 10G WAN link (wired downloads fell
+# from 9.4 to 0.8 Gbit/s while a 6 GHz download ran), and the paused sender's
+# own queue grew to 35-95 ms of latency and released bursts that left the
+# radio idle.  Without pause the router drops instead and TCP adjusts
+# (2026-10-14).
+#
+# The RTL9303 ports (lan1, lan2, lan10g, moca): pause stays at the kernel
+# default, which is ON by negotiation.  The switch buffers only ~300-400 KB
+# per 2.5G port, so a 10G host streaming to a 2.5G client lost 2.5-4.5 % of
+# its frames with pause off and 0 % with it on (release 4 reports, measured
+# 2026-11-06).  Releases 3 and 4 wrote pause/asym_pause 0 on these ports
+# too; that default is removed here once (network.globals.rtl_pause_default
+# marks it done), so a value a user sets from now on is kept.  Set pause=0 /
+# asym_pause=0 on a device to turn it off.
+#
+# netifd clears the advertised Pause/Asym_Pause bits for a device with
+# pause/asym_pause 0 and leaves the port alone when the options are absent.
+case "$board" in
+verizon,cr1000a)
+	for port in wan lan1 lan2 lan10g moca; do
+		sec=
+		for s in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.name='$port'$/\1/p"); do
+			[ "$(uci -q get network.$s)" = device ] && sec=$s && break
+		done
+		if [ "$port" = wan ]; then
+			if [ -z "$sec" ]; then
+				sec=$(uci add network device)
+				uci set network.$sec.name="$port"
+			fi
+			[ -n "$(uci -q get network.$sec.pause)" ] || uci set network.$sec.pause=0
+			[ -n "$(uci -q get network.$sec.asym_pause)" ] || uci set network.$sec.asym_pause=0
+		elif [ -n "$sec" ] && [ "$(uci -q get network.globals.rtl_pause_default)" != negotiated ]; then
+			# the release 3/4 default, not a user's choice: back to the kernel default
+			[ "$(uci -q get network.$sec.pause)" = 0 ] && uci delete network.$sec.pause
+			[ "$(uci -q get network.$sec.asym_pause)" = 0 ] && uci delete network.$sec.asym_pause
+		fi
+	done
+	# done once: a pause=0 a user sets from now on is theirs
+	uci set network.globals.rtl_pause_default=negotiated
+	uci commit network
+	;;
+esac
+
+exit 0

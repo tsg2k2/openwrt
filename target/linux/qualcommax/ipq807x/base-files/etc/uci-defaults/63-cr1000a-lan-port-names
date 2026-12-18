@@ -1,0 +1,52 @@
+. /lib/functions.sh
+
+# Up to release 7 the two 2.5G ports had each other's name: the jack printed
+# "LAN 1" was lan2. The names follow the case now, so a kept configuration
+# that treats the two ports differently (WAN on one of them, a per-port
+# setting, an LED) would move to the other jack. Swap the two names in the
+# files that name ports, once (network.globals.lan_port_names marks it).
+# With both ports in br-lan and nothing set per port, this changes nothing.
+
+[ "$(board_name)" = "verizon,cr1000a" ] || exit 0
+[ "$(uci -q get network.globals.lan_port_names)" = case ] && exit 0
+
+# a name counts when no letter or digit touches it: "lan1", "white:lan1",
+# "lan1_white", "LAN1 white", but not "vlan1" or "lan10g". Each rule runs
+# twice because a match takes its separator with it ("lan1 lan2").
+B='[^A-Za-z0-9]'
+swap="
+s/(^|$B)lan1($B|\$)/\1@P2@\2/g; s/(^|$B)lan1($B|\$)/\1@P2@\2/g
+s/(^|$B)lan2($B|\$)/\1lan1\2/g; s/(^|$B)lan2($B|\$)/\1lan1\2/g
+s/@P2@/lan2/g
+s/(^|$B)LAN1($B|\$)/\1@P2@\2/g; s/(^|$B)LAN1($B|\$)/\1@P2@\2/g
+s/(^|$B)LAN2($B|\$)/\1LAN1\2/g; s/(^|$B)LAN2($B|\$)/\1LAN1\2/g
+s/@P2@/LAN2/g
+"
+
+# whole file: every name in these is a port, its LED or its section
+for f in system phy_thermal lldpd; do
+	[ -s /etc/config/$f ] && sed -i -E "$swap" /etc/config/$f
+done
+
+# only the options that hold a device: interface, zone and host names stay
+dev="^[[:space:]]*(option|list)[[:space:]]+(device|ifname|ports|interface|Interface)[[:space:]]"
+for f in network firewall sqm luci_statistics upnpd; do
+	[ -s /etc/config/$f ] && sed -i -E "/$dev/{$swap}" /etc/config/$f
+done
+# a device section names its port in "option name"
+[ -s /etc/config/network ] && {
+	awk '
+	/^config /	{ dev = ($2 == "device") }
+	dev && /^[ \t]*option[ \t]+name[ \t]+.?lan[12].?[ \t]*$/ {
+		if ($0 ~ /lan1/) sub(/lan1/, "lan2"); else sub(/lan2/, "lan1")
+	}
+	{ print }' /etc/config/network > /tmp/network.portnames &&
+		cat /tmp/network.portnames > /etc/config/network
+	rm -f /tmp/network.portnames
+}
+
+uci -q get network.globals > /dev/null || uci -q set network.globals=globals
+uci -q set network.globals.lan_port_names=case
+uci -q commit network
+
+exit 0

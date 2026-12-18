@@ -1,0 +1,1140 @@
+/dts-v1/;
+
+/*
+ * Verizon CR1000A — full profile.
+ *
+ * IPQ8072 SoC with both ath11k radios (2.4/5 GHz on-SoC + 6 GHz QCN9074 over
+ * PCIe), the IPQ-side AQR113C 10G "WAN" RJ45 (ESS port 6), and an SPI-attached RTL9303
+ * switch (ESS port 5, 10GBase-R CPU link) that fans out the four LAN ports plus the
+ * MXL3711 MoCA 2.5G link:
+ *
+ *   ESS port 6 -> AQR113C            : 10G "WAN" RJ45                 (label "wan")
+ *   ESS port 5 -> RTL9303 port 27    : 10GBase-R CPU uplink to switch (label "lan")
+ *     RTL9303 port 8  -> AQR113C #2  : 10G LAN RJ45            (label "lan10g")
+ *     RTL9303 port 20 -> RTL8221B    : 2.5G LAN, casing "LAN1" (label "lan1")
+ *     RTL9303 port 24 -> RTL8221B    : 2.5G LAN, casing "LAN2" (label "lan2")
+ *     RTL9303 port 25 -> MXL3711     : MoCA 2.5G (HSGMII)      (label "moca")
+ *
+ * The RTL9303 (kmod-rtl930x-spi DSA driver) and the MXL3711 MoCA PHY
+ * (kmod-phy-mxl371x) are out-of-tree; the front-panel LEDs use the in-tree
+ * leds-fan5646 (1-wire white) and leds-cr1000a-rgb (i2c 0x30) drivers.
+ */
+
+#include "ipq8074.dtsi"
+#include "ipq8074-hk-cpu.dtsi"
+#include "ipq8074-ess.dtsi"
+#include "pmp8074.dtsi"	/* the pmp8074 PMIC on &spmi_bus */
+#include "ipq8074-nss.dtsi"	/* the NSS cores and region (disabled; enabled below) */
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "Verizon CR1000A";
+	compatible = "verizon,cr1000a", "qcom,ipq8074";
+
+	aliases {
+		sdhc1 = &sdhc_1;
+		serial0 = &blsp1_uart5;
+		label-mac-device = &ipq_lan;
+		/* diag.sh: white blinks while booting and stays on after, as before;
+		 * red blinks in failsafe, blue during a sysupgrade */
+		led-boot = &led_status_white;
+		led-running = &led_status_white;
+		led-failsafe = &led_status_red;
+		led-upgrade = &led_status_blue;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/* past a critical trip, reboot rather than stay powered off */
+		bootargs-append = " hw_protection=reboot";
+	};
+
+	keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&button_pins>;
+		pinctrl-names = "default";
+
+		reset {
+			debounce-interval = <0x3c>;
+			gpios = <&tlmm 0x2c GPIO_ACTIVE_LOW>;
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+		};
+
+		wps {
+			debounce-interval = <0x3c>;
+			gpios = <&tlmm 0x2a GPIO_ACTIVE_LOW>;
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+		};
+	};
+
+	/*
+	 * IPQ8074 has no software-controlled PMIC for the USB PHY rails; they
+	 * are fixed always-on regulators on the board.
+	 */
+	reg_usb_vdd: regulator-usb-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_vdd_0p9";
+		regulator-min-microvolt = <925000>;
+		regulator-max-microvolt = <925000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	reg_usb_vdda_pll: regulator-usb-vdda-pll {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_vdda_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	reg_usb_vdda_dpdm: regulator-usb-vdda-dpdm {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_vdda_3p3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&soc {
+	/*
+	 * Front-panel LED power rail. GPIO58 (enable-active-high) gates the
+	 * supply for BOTH the fan5646 white channel and the i2c 0x30 RGB chip.
+	 * The OEM asserts GPIO58 in U-Boot (so its boot LED lights before
+	 * Linux); model it as a regulator so Linux powers the rail at boot
+	 * regardless of the bootloader.  regulator-always-on keeps the RGB
+	 * powered independent of the fan5646 (white) brightness, since the
+	 * fan5646 driver enables/disables this same supply on brightness changes.
+	 */
+	fan5646_vreg: fan5646_vreg {
+		compatible = "regulator-fixed";
+		regulator-name = "fan5646_vreg";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 58 0>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	led_status_white: fan5646 {
+		status = "okay";
+		compatible = "fsi,leds-fan5646";
+		linux-name = "white:status";
+		label = "white:status";	/* what diag.sh's alias lookup reads */
+		gpios = <&tlmm 0x1d 0x2>; /* COMM GPIO, GPIOF_DIR_OUT | GPIOF_INIT_HIGH */
+		full-current = <0xc0>; /* 20 mA (ISET=0xC0); brightness scales down from this cap */
+		tsleep = <3>; /* short 1-wire phase (us); long phase = 3*tsleep (3/9us) */
+		fan5646-supply = <&fan5646_vreg>;
+		default-state = "on"; /* solid white at boot = unit powered (override via uci) */
+	};
+};
+
+&blsp1_i2c3 {
+	status = "okay";
+	pinctrl-0 = <&i2c_2_pins>;
+	pinctrl-names = "default";
+
+	/*
+	 * Front-panel status LED — TI LP5562 RGBW driver (the OEM "Router
+	 * Status LED": white=boot, blue=ready, red=fault, etc.).  The R/G/B
+	 * dies are driven here; the shared white die is driven by the fan5646
+	 * 1-wire channel above.  The chip powers up with CHIP_EN clear, so it
+	 * stays dark until this driver enables it.
+	 */
+	led-controller@30 {
+		compatible = "ti,lp5562";
+		reg = <0x30>;
+		clock-mode = /bits/ 8 <1>; /* internal clock */
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * Single RGB multicolor LED: one /sys/class/leds entry with a
+		 * multi_intensity colour mix (needs the lp5562
+		 * multicolor_brightness_fn from patch 0923; without it a
+		 * multi-led node oopses the kernel).  The shared white die is
+		 * driven by the fan5646 1-wire channel.  Channel reg = LP5562
+		 * output: 0 = red (PWM 0x04), 1 = green (0x03), 2 = blue (0x02).
+		 */
+		multi-led@0 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <0x0>;
+			color = <LED_COLOR_ID_RGB>;
+			function = LED_FUNCTION_STATUS;
+
+			led@0 {
+				reg = <0x0>;
+				/* lp55xx names a multi-led after its children's
+				 * chan-name; one is enough. */
+				chan-name = "rgb:status";
+				color = <LED_COLOR_ID_RED>;
+				led-cur = /bits/ 8 <0xaf>;
+				max-cur = /bits/ 8 <0xff>;
+			};
+			led@1 {
+				reg = <0x1>;
+				color = <LED_COLOR_ID_GREEN>;
+				led-cur = /bits/ 8 <0xaf>;
+				max-cur = /bits/ 8 <0xff>;
+			};
+			led@2 {
+				reg = <0x2>;
+				color = <LED_COLOR_ID_BLUE>;
+				led-cur = /bits/ 8 <0xaf>;
+				max-cur = /bits/ 8 <0xff>;
+			};
+		};
+
+		/*
+		 * Mono-colour view of the SAME three dies, registered in
+		 * parallel with the multi-led above.  The multi-led keeps the
+		 * OEM status-lamp semantics (one entry, multi_intensity colour
+		 * mix); these three give each die its own /sys/class/leds entry
+		 * so an ordinary netdev trigger can drive it -- which a
+		 * multicolor classdev cannot do.
+		 *
+		 * Both views write the same LP5562 PWM registers (reg = the
+		 * output index, identical to the multi-led sub-nodes), so they
+		 * are ALTERNATIVES: whichever wrote last owns the die.  Drive
+		 * one view or the other, not both.
+		 *
+		 * chan-name is what lp55xx uses verbatim for the classdev name
+		 * (leds-lp55xx-common.c lp55xx_init_led); without it the name
+		 * would fall back to "<client>:channel<N>".
+		 *
+		 * Every name says "status": the four dies are one front lamp,
+		 * so a name gives the colour, not a role.  What a die shows is
+		 * its trigger, set in /etc/config/system.
+		 *
+		 * led-cur is mandatory here: lp55xx_init_led silently SKIPS a
+		 * logical LED whose led_current is 0.
+		 *
+		 * These four children are also the limit: lp5562 max_channel is
+		 * 4, and lp55xx registers one logical LED per child node.
+		 */
+		led_status_red: led@0 {
+			reg = <0x0>;
+			chan-name = "red:status";
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			led-cur = /bits/ 8 <0xaf>;
+			max-cur = /bits/ 8 <0xff>;
+		};
+
+		led@1 {
+			reg = <0x1>;
+			chan-name = "green:status";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			led-cur = /bits/ 8 <0xaf>;
+			max-cur = /bits/ 8 <0xff>;
+		};
+
+		led_status_blue: led@2 {
+			reg = <0x2>;
+			chan-name = "blue:status";
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_STATUS;
+			led-cur = /bits/ 8 <0xaf>;
+			max-cur = /bits/ 8 <0xff>;
+		};
+	};
+};
+
+&blsp1_spi5 {
+	pinctrl-0 = <&spi_4_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	rtl9301: spi@0 {
+		compatible = "realtek,rtl9301-spi";
+		reg = <0x00>;
+		spi-max-frequency = <12000000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * RTL9303 DSA switch — probed by kmod-rtl930x-dsa once the SPI
+		 * regmap is live.  Port layout (from OEM init):
+		 *   8    : XGS uplink to AQR113C #2 (10G LAN, label "lan10g")
+		 *   20   : HSGMII 2.5G LAN, casing "LAN1" -> label "lan1" (RTL8221B)
+		 *   24   : HSGMII 2.5G LAN, casing "LAN2" -> label "lan2" (RTL8221B)
+		 *   25   : HSGMII uplink to MXL3711 (MoCA 2.5G)
+		 *   27   : CPU port -> IPQ8072 ESS port 5 via 10GBase-R
+		 *   28   : internal MIPS CPU bus (MIPS disabled on CR1000A; unused)
+		 */
+		switch@0 {
+			compatible = "realtek,rtl9301-switch", "realtek,otto-switch",
+				     "syscon";
+			reg = <0>;
+
+			/*
+			 * Its own DSA tree.  The IPQ PPE switch is tree 0
+			 * switch 0, and this one hangs off one of that tree's
+			 * USER ports rather than being a cross-chip peer, so
+			 * sharing a tree collides:
+			 * "A DSA switch with index 0 already exists in tree 0".
+			 */
+			dsa,member = <1 0>;
+
+			ethernet-ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@8 {
+					reg = <8>;
+					label = "lan10g";
+						/* phylib drives this PHY; phylink owns the switch-side
+						 * link, so the HW poller must not also drive it. */
+						realtek,no-hw-polling;
+					pcs-handle = <&serdes3 0>;
+					phy-handle = <&aqr_p8>;
+					/*
+					 * USXGMII (10G-SXGMII): the AQR113C
+					 * rate-adapts 5G/2.5G/1G clients in-band,
+					 * like the WAN AQR on the IPQ side. A 10G
+					 * client runs the lane as plain 10GBASE-R
+					 * (see the PHY node); phylink moves the
+					 * lane between the two.
+					 */
+					phy-mode = "usxgmii";
+				};
+
+				port@20 {
+					reg = <20>;
+					label = "lan1";
+						/* phylib drives this PHY; phylink owns the switch-side
+						 * link, so the HW poller must not also drive it. */
+						realtek,no-hw-polling;
+					pcs-handle = <&serdes5 0>;
+					phy-handle = <&rtl8221b_p20>;
+					/* The lane follows the PHY (SGMII, then
+					 * 2500BASE-X once the PHY reports it).  Not
+					 * in-band: a write to this PHY's SerDes
+					 * in-band register, which phylink issues on
+					 * every in-band lane reconfiguration, resets
+					 * its copper advertisement to 2.5G only. */
+					phy-mode = "sgmii";
+				};
+
+				port@24 {
+					reg = <24>;
+					label = "lan2";
+						/* phylib drives this PHY; phylink owns the switch-side
+						 * link, so the HW poller must not also drive it. */
+						realtek,no-hw-polling;
+					pcs-handle = <&serdes6 0>;
+					phy-handle = <&rtl8221b_p24>;
+					/* The lane follows the PHY (SGMII, then
+					 * 2500BASE-X once the PHY reports it).  Not
+					 * in-band: a write to this PHY's SerDes
+					 * in-band register, which phylink issues on
+					 * every in-band lane reconfiguration, resets
+					 * its copper advertisement to 2.5G only. */
+					phy-mode = "sgmii";
+				};
+
+				port@25 {
+					reg = <25>;
+					label = "moca";
+					/* its PHY is on the SoC's MDIO bus, out of the HW
+					 * poller's reach: phylink owns this link too. */
+					realtek,no-hw-polling;
+					pcs-handle = <&serdes7 0>;
+					phy-handle = <&mxl3711>;
+					/*
+					 * The MXL3711 MoCA MAC speaks HSGMII (2.5G
+					 * SGMII), distinct from 2500BASE-X at the PCS
+					 * layer.  Both ends read this single standard
+					 * phy-mode: the switch brings its SerDes up in
+					 * HISGMII, the MXL PHY driver sets its MAC PCS
+					 * to match.  Matches the OEM (SDS7 = HISGMII).
+					 */
+					phy-mode = "2500base-x";
+				};
+
+				port@27 {
+					reg = <27>;
+					ethernet = <&ipq_lan>;
+					pcs-handle = <&serdes9 0>;
+					phy-mode = "10gbase-r";
+					/*
+					 * Boot straight into the 802.1Q-based
+					 * tagger: the PPE can parse (and RSS-
+					 * hash) the ctag, which the inline OTTO
+					 * tag defeats, and the ppe-flowtable
+					 * hardware NAT offload depends on it.
+					 */
+					dsa-tag-protocol = "rtl_otto-8021q";
+
+					fixed-link {
+						speed = <10000>;
+						full-duplex;
+					};
+				};
+			};
+
+			/*
+			 * RTL9303 SMI master, driven by the (backported) mainline
+			 * realtek,rtl9301-mdio controller over the switch syscon
+			 * regmap that kmod-rtl930x-spi registers.  PHYs sit at
+			 * their strapped MDIO addresses on the physical SMI buses;
+			 * the controller derives the switch-port mapping from the
+			 * phy-handles in ethernet-ports.
+			 *
+			 * The RTL8221B PHYs are managed in Clause-22 mode so the
+			 * realtek driver reaches their vendor (paged) registers;
+			 * the AQR113C bus runs Clause-45.
+			 */
+			mdio-controller {
+				compatible = "realtek,rtl9301-mdio", "realtek,otto-mdio";
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				mdio-bus@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					rtl8221b_p20: ethernet-phy@7 {
+						reg = <7>;
+						label = "lan1";	/* names its hwmon temperature */
+
+						/* the jack LEDs: white on the right, yellow on the left */
+						leds {
+							#address-cells = <1>;
+							#size-cells = <0>;
+
+							led@0 {
+								reg = <0>;
+								color = <LED_COLOR_ID_WHITE>;
+								label = "white:lan1";
+							};
+
+							led@1 {
+								reg = <1>;
+								color = <LED_COLOR_ID_YELLOW>;
+								label = "yellow:lan1";
+							};
+						};
+					};
+				};
+
+				mdio-bus@1 {
+					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					rtl8221b_p24: ethernet-phy@3 {
+						reg = <3>;
+						label = "lan2";	/* names its hwmon temperature */
+
+						/* the jack LEDs: white on the right, yellow on the left */
+						leds {
+							#address-cells = <1>;
+							#size-cells = <0>;
+
+							led@0 {
+								reg = <0>;
+								color = <LED_COLOR_ID_WHITE>;
+								label = "white:lan2";
+							};
+
+							led@1 {
+								reg = <1>;
+								color = <LED_COLOR_ID_YELLOW>;
+								label = "yellow:lan2";
+							};
+						};
+					};
+				};
+
+				mdio-bus@2 {
+					reg = <2>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/*
+					 * AQR113C (10G LAN, switch port 8).  The
+					 * PHY runs its provisioned USXGMII system
+					 * interface and rate-adapts the copper
+					 * in-band; the switch lane follows via
+					 * phylink (port@8 phy-mode "usxgmii").
+					 */
+					aqr_p8: ethernet-phy@0 {
+						compatible = "ethernet-phy-ieee802.3-c45";
+						reg = <0>;
+						label = "lan10g";	/* names its hwmon temperature */
+						/*
+						 * 10 Gbps needs no rate adaptation, and
+						 * in plain 10GBASE-R the PHY's loopback
+						 * returns frames the switch MAC accepts,
+						 * so "ethtool -t" passes on a 10G link.
+						 */
+						aquantia,10g-host-10gbase-r;
+
+						/* the jack LEDs: white on the right, yellow on the left */
+						leds {
+							#address-cells = <1>;
+							#size-cells = <0>;
+
+							led@0 {
+								reg = <0>;
+								color = <LED_COLOR_ID_WHITE>;
+								label = "white:lan10g";
+							};
+
+							led@1 {
+								reg = <1>;
+								color = <LED_COLOR_ID_YELLOW>;
+								label = "yellow:lan10g";
+							};
+						};
+					};
+				};
+			};
+
+			/*
+			 * SerDes register access as a Clause-45 MDIO bus
+			 * (mdio-realtek-otto-serdes), over the same switch
+			 * syscon regmap.  The PCS bring-up reads/writes the
+			 * SerDes pages through this bus.
+			 */
+			/*
+			 * Upstream's rtl83xx now reaches the switch tables
+			 * through drivers/soc/realtek/otto_table.c, which takes
+			 * its regmap from THIS node's parent - so it has to be a
+			 * child of the switch syscon, like the buses below.
+			 * Without it the switch refuses to probe:
+			 * "error -ENODEV: no switch table access".
+			 */
+			table {
+				compatible = "realtek,otto-table";
+			};
+
+			/*
+			 * The switch's temperature meter, read through the
+			 * switch syscon by the realtek target's thermal driver.
+			 */
+			switch_tsens: thermal {
+				compatible = "realtek,rtl9300-thermal";
+				#thermal-sensor-cells = <0>;
+			};
+
+			serdes_mdio: mdio-serdes {
+				compatible = "realtek,rtl9301-serdes-mdio",
+					     "realtek,otto-serdes-mdio";
+			};
+
+			/*
+			 * The RTL-Otto PCS drives the SerDes lanes; ports bind
+			 * to them via pcs-handle and phylink configures each
+			 * lane on link bring-up.
+			 *
+			 * Only the 10G AQR lane (SDS3) tolerates the loopback
+			 * RX calibration on this board; on the other lanes it
+			 * fails and wedges RX, so they opt out.
+			 */
+			pcs {
+				compatible = "realtek,rtl9301-pcs",
+					     "realtek,otto-pcs";
+				/*
+				 * The PCS reaches the SerDes pages through the
+				 * clause-45 bus above; upstream now requires
+				 * the link to be explicit ("MDIO parent bus
+				 * not found" otherwise).
+				 */
+				mdio-parent-bus = <&serdes_mdio>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				serdes3: serdes@3 {
+					reg = <3>;
+					#pcs-cells = <1>;
+				};
+				serdes5: serdes@5 {
+					reg = <5>;
+					#pcs-cells = <1>;
+					realtek,skip-rx-calibration;
+				};
+				serdes6: serdes@6 {
+					reg = <6>;
+					#pcs-cells = <1>;
+					realtek,skip-rx-calibration;
+				};
+				serdes7: serdes@7 {
+					reg = <7>;
+					#pcs-cells = <1>;
+					realtek,skip-rx-calibration;
+					/*
+					 * The MXL3711 MoCA MAC is a fixed link
+					 * partner with no auto-negotiating PHY,
+					 * so the lane never asserts its own RX
+					 * signal-detect: force the analog RX
+					 * enable (page 0x00 reg 0x02 bit 8) or
+					 * the lane syncs but never receives.
+					 *
+					 * The OEM also selects the fiber media type
+					 * on this lane (WDIG page 0x1f reg 0x0b bit
+					 * 1, dal_longan_construct_mac_default_10gmedia
+					 * _fiber for its fiber-class ports): the June
+					 * 2026 bring-up that carried 2.3 Gbit/s had
+					 * it set; the 6.18 lane came up without it
+					 * and lost 0.15 % of the frames the MoCA chip
+					 * sent (per byte, no CRC counted: an RX-lane
+					 * margin), 2.3 G -> 160 M for TCP.
+					 */
+					realtek,sds-regs-override =
+						<0x00 0x02 0x0100 0x0100>,
+						<0x1f 0x0b 0x0002 0x0002>;
+					/*
+					 * MoCA runs HSGMII (rate-adapting 2.5G
+					 * SGMII), not clause-37 2500BASE-X: same
+					 * lane rate, different mode value.
+					 */
+					realtek,hisgmii;
+				};
+				serdes9: serdes@9 {
+					reg = <9>;
+					#pcs-cells = <1>;
+					realtek,skip-rx-calibration;
+					/*
+					 * CPU uplink to the IPQ8072 ESS port 5 MAC
+					 * (10GBASE-R fiber on both ends):
+					 * select the 10G fiber media standard
+					 * (FIB page 0x02 reg 0x00: bit 13 set,
+					 * bit 6 clear) — the lane links without
+					 * it but never passes data.
+					 */
+					realtek,sds-regs-override =
+						<0x02 0x00 0x2040 0x2000>;
+				};
+			};
+		};
+	};
+};
+
+&blsp1_uart5 {
+	status = "okay";
+};
+
+&prng {
+	status = "okay";
+};
+
+&edma {
+	status = "okay";
+};
+
+/*
+ * UNIPHY1 carries ESS port 5 (10GBase-R to the RTL9303) and UNIPHY2 carries
+ * ESS port 6 (USXGMII to the AQR113C).  ipq8074-ess.dtsi ships them disabled,
+ * and the PPE refuses a port whose PCS lane is not enabled
+ * ("couldn't find a PCS for usxgmii").
+ */
+&uniphy1 {
+	status = "okay";
+};
+
+&uniphy2 {
+	status = "okay";
+};
+
+
+&sdhc_1 {
+	status = "okay";
+
+	card@0 {
+		compatible = "mmc-card";
+		reg = <0>;
+
+		partitions {
+			compatible = "gpt-partitions";
+
+			block-partition-env {
+				partname = "0:APPSBLENV";
+
+				nvmem-layout {
+					compatible = "u-boot,env";
+
+					/* the board MAC; each interface takes it plus an offset */
+					base_mac: baseMAC {
+						compatible = "mac-base";
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&tlmm {
+	mdio_pins: mdio-pins {
+		mdc {
+			pins = "gpio68";
+			function = "mdc";
+			drive-strength = <8>;
+			bias-pull-up;
+		};
+
+		mdio {
+			pins = "gpio69";
+			function = "mdio";
+			drive-strength = <8>;
+			bias-pull-up;
+		};
+	};
+
+	spi_4_pins: spi-4-pins {
+		pins = "gpio5", "gpio6", "gpio7", "gpio8";
+		function = "blsp4_spi0";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	i2c_2_pins: i2c-2-pins {
+		pins = "gpio46", "gpio47";
+		function = "blsp2_i2c";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	button_pins: button_pins {
+		wps_button {
+			pins = "gpio42";
+			function = "gpio";
+			drive-strength = <0x08>;
+			bias-pull-up;
+		};
+
+		reset_button {
+			pins = "gpio44";
+			function = "gpio";
+			drive-strength = <0x08>;
+			bias-pull-up;
+		};
+	};
+};
+
+&mdio {
+	status = "okay";
+	pinctrl-0 = <&mdio_pins>;
+	pinctrl-names = "default";
+	reset-gpios = <&tlmm 37 GPIO_ACTIVE_LOW>;
+
+	/* AQR113C on the physical "WAN" RJ45, reached on the SoC MDIO bus. */
+	aqr113c: ethernet-phy@8 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x08>;
+		label = "wan";	/* names its hwmon temperature */
+
+		/* the jack LEDs: white on the right, yellow on the left */
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_WHITE>;
+				label = "white:wan";
+			};
+
+			led@1 {
+				reg = <1>;
+				color = <LED_COLOR_ID_YELLOW>;
+				label = "yellow:wan";
+			};
+		};
+	};
+
+	/*
+	 * MXL3711 MoCA SoC on the SoC MDIO bus.  The MoCA<->switch link mode
+	 * comes from the RTL9303 port@25 phy-mode ("hsgmii").  SoC hardware
+	 * reset is TLMM GPIO 56, active-low; owned by the MDIO core and pulsed
+	 * via phy_device_reset() with the OEM 5ms/50ms timing.
+	 */
+	mxl3711: ethernet-phy@f {
+		reg = <0x0f>;
+		label = "moca";	/* names its hwmon temperature */
+		reset-gpios = <&tlmm 56 GPIO_ACTIVE_LOW>;
+		reset-assert-us = <5000>;
+		reset-deassert-us = <50000>;
+		nvmem-cells = <&base_mac 5>;
+		nvmem-cell-names = "mac-address";
+	};
+};
+
+&switch {
+	status = "okay";
+
+	pinctrl-names = "default";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* CPU port, internal link to the EDMA */
+		port@0 {
+			reg = <0>;
+			ethernet = <&edma>;
+			phy-mode = "internal";
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+
+		/*
+		 * Port 5 -> RTL9303 CPU port 27, 10GBase-R over UNIPHY1.
+		 * No PHY on this link: it is switch-to-switch, so it is a
+		 * fixed link and the RTL9303 hangs its own DSA tree off this
+		 * user port (see the rtl9301 node's port@27 conduit).
+		 */
+		ipq_lan: port@5 {
+			reg = <5>;
+			label = "lan";
+			phy-mode = "10gbase-r";
+			pcs-handle = <&uniphy1 0>;
+
+			fixed-link {
+				speed = <10000>;
+				full-duplex;
+			};
+		};
+
+		/* Port 6 -> AQR113C, the physical 10G "WAN" RJ45 */
+		port@6 {
+			reg = <6>;
+			label = "wan";
+			phy-handle = <&aqr113c>;
+			phy-mode = "usxgmii";
+			managed = "in-band-status";
+			pcs-handle = <&uniphy2 0>;
+			/* The AQR113C runs EEE itself (aquantia patch 0929). */
+			qcom,phy-controlled-eee;
+		};
+	};
+};
+
+&ssphy_0 {
+	status = "okay";
+	vdda-phy-supply = <&reg_usb_vdd>;
+	vdda-pll-supply = <&reg_usb_vdda_pll>;
+};
+
+&ssphy_1 {
+	status = "okay";
+	vdda-phy-supply = <&reg_usb_vdd>;
+	vdda-pll-supply = <&reg_usb_vdda_pll>;
+};
+
+&qusb_phy_0 {
+	status = "okay";
+	vdd-supply = <&reg_usb_vdd>;
+	vdda-pll-supply = <&reg_usb_vdda_pll>;
+	vdda-phy-dpdm-supply = <&reg_usb_vdda_dpdm>;
+};
+
+&qusb_phy_1 {
+	status = "okay";
+	vdd-supply = <&reg_usb_vdd>;
+	vdda-pll-supply = <&reg_usb_vdda_pll>;
+	vdda-phy-dpdm-supply = <&reg_usb_vdda_dpdm>;
+};
+
+&usb_0 {
+	status = "okay";
+	/* host-only on this board (the controller reports so; the OEM agrees) */
+	dr_mode = "host";
+	/* the DWC3 does U1/U2; without this xHCI disables USB 3 LPM */
+	snps,usb3_lpm_capable;
+};
+
+&usb_1 {
+	status = "okay";
+	/* host-only on this board (the controller reports so; the OEM agrees) */
+	dr_mode = "host";
+	/* the DWC3 does U1/U2; without this xHCI disables USB 3 LPM */
+	snps,usb3_lpm_capable;
+};
+
+&wifi {
+	status = "okay";
+	qcom,calibration-variant = "Verizon-CR1000A";
+	/* served by the NSS Wi-Fi offload (its lanes below): ath11k sizes this device's REO rings
+	 * for the engine's batched reap and defaults it to 802.3 decap, the frames the engine
+	 * forwards; the other radios would stay stock */
+	qcom,nss-offload;
+	#cooling-cells = <2>;	/* the radios' TX duty cycle, 0-100 % off */
+};
+
+&pcie0 {
+	status = "okay";
+	num-lanes = <1>;	/* the IPQ8074 PCIe0 PHY is x1; the OEM DT agrees */
+	perst-gpios = <&tlmm 61 GPIO_ACTIVE_LOW>;
+
+	pcie@0 {
+		qcn9074: wifi@0,0 {
+			status = "okay";
+
+			/* ath11k has no DT compatible for PCI cards */
+			compatible = "pci17cb,1104";
+			reg = <0x00010000 0 0 0 0>;
+
+			qcom,calibration-variant = "Verizon-CR1000A";
+			qcom,nss-offload;	/* lane@2 below */
+			#cooling-cells = <2>;
+			#thermal-sensor-cells = <1>;	/* the card's own sensor, per radio */
+		};
+	};
+};
+
+&pcie_qmp0 {
+	status = "okay";
+};
+
+/* PCIe1 carries no device on the CR1000A. */
+&pcie1 {
+	status = "disabled";
+};
+
+&pcie_qmp1 {
+	status = "disabled";
+};
+
+/* The NSS (ipq8074-nss.dtsi): core 0 runs the Wi-Fi offload; core 1 is held for later services
+ * and stays off. */
+&nss0 {
+	status = "okay";
+	/* the NPU rail (PMIC s4, the npu_cpr power domain) follows the core's rate */
+	operating-points-v2 = <&nss_opp_table>;
+	power-domains = <&npu_cpr 0>;
+	#cooling-cells = <2>;	/* caps the core clock: 1689.6, 1497.6, 748.8 MHz */
+};
+
+/* One lane per radio, in firmware worker order: qcom,radio names the radio's ath11k device and
+ * its pdev. */
+&nss_pool {
+	status = "okay";
+};
+
+&nss_wifi {
+	status = "okay";
+
+	lane@0 {
+		reg = <0>;
+		qcom,radio = <&wifi 0>;		/* 5 GHz */
+	};
+
+	lane@1 {
+		reg = <1>;
+		qcom,radio = <&wifi 1>;		/* 2.4 GHz */
+	};
+
+	lane@2 {
+		reg = <2>;
+		qcom,radio = <&qcn9074 0>;	/* 6 GHz, on PCIe */
+	};
+};
+
+/ {
+	thermal-zones {
+		switch-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			/* the meter reads whole degrees Celsius */
+			coefficients = <1000 0>;
+			thermal-sensors = <&switch_tsens>;
+
+			trips {
+				switch-crit {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+};
+
+/*
+ * PMIC sensors. The ADC channels reach hwmon through iio-hwmon, labelled
+ * by the ADC's own channel labels; the die temperature comes with the
+ * PMIC temperature alarm's thermal zone below. pa_therm1/2 have no
+ * thermistor fitted (they read -38 C).
+ */
+/ {
+	pmic-sensors {
+		compatible = "iio-hwmon";
+		io-channels = <&pmp8074_adc ADC5_XO_THERM_100K_PU>,
+			      <&pmp8074_adc ADC5_AMUX_THM3_100K_PU>,
+			      <&pmp8074_adc ADC5_VPH_PWR>;
+	};
+};
+
+/*
+ * The PMIC's real-time clock: sysfixtime saves the time to it at shutdown
+ * and loads it at boot, so a reboot keeps the clock before NTP answers.
+ * Whether it also runs through a power cut depends on a backup cell.
+ */
+&pmp8074_rtc {
+	status = "okay";
+};
+
+&spmi_bus {
+	pmic@0 {
+		pmp8074_temp: temp-alarm@2400 {
+			compatible = "qcom,spmi-temp-alarm";
+			reg = <0x2400>;
+			interrupts = <0x0 0x24 0x0 IRQ_TYPE_EDGE_BOTH>;
+			io-channels = <&pmp8074_adc ADC5_DIE_TEMP>;
+			io-channel-names = "thermal";
+			#thermal-sensor-cells = <0>;
+		};
+	};
+};
+
+/ {
+	thermal-zones {
+		pmic-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&pmp8074_temp>;
+
+			trips {
+				pmic-hot {
+					temperature = <115000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+				pmic-crit {
+					temperature = <145000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+		};
+
+	};
+};
+
+/*
+ * Slow down before the critical trip (110 C on the SoC, a reboot). The NSS
+ * core drops one clock step at 100 C and to its lowest at 105 C. The radios
+ * cut their transmit duty cycle: up to 50 % off from 100 C, up to 80 % from
+ * 105 C. The QCN9074 card has no SoC sensor; it reports its own temperature
+ * and has no critical trip (a hot 6 GHz card does not reboot the router).
+ *
+ * The SoC zones poll every 2 s. The base dtsi polls them only while a
+ * passive trip is crossed; step_wise lifts the cooling only on a falling
+ * sample, so a zone that crossed back below its trip on a level sample was
+ * not read again and kept the radios or the NSS core throttled.
+ */
+#define CR1000A_PASSIVE(name)						\
+	name##_warm: trip-warm {					\
+		temperature = <100000>;					\
+		hysteresis = <5000>;					\
+		type = "passive";					\
+	};								\
+	name##_hot: trip-hot {						\
+		temperature = <105000>;					\
+		hysteresis = <3000>;					\
+		type = "passive";					\
+	}
+
+&{/thermal-zones/nss-top-thermal} {
+	polling-delay = <2000>;
+	trips { CR1000A_PASSIVE(nss_top); };
+	cooling-maps {
+		map0 { trip = <&nss_top_warm>; cooling-device = <&nss0 0 1>; };
+		map1 { trip = <&nss_top_hot>; cooling-device = <&nss0 1 2>; };
+	};
+};
+
+&{/thermal-zones/nss0-thermal} {
+	polling-delay = <2000>;
+	trips { CR1000A_PASSIVE(nss_0); };
+	cooling-maps {
+		/* map0 is ipq8074.dtsi's: the NPU rail drops its cold margin once warm */
+		map1 { trip = <&nss_0_warm>; cooling-device = <&nss0 0 1>; };
+		map2 { trip = <&nss_0_hot>; cooling-device = <&nss0 1 2>; };
+	};
+};
+
+&{/thermal-zones/nss1-thermal} {
+	polling-delay = <2000>;
+	trips { CR1000A_PASSIVE(nss_1); };
+	cooling-maps {
+		map0 { trip = <&nss_1_warm>; cooling-device = <&nss0 0 1>; };
+		map1 { trip = <&nss_1_hot>; cooling-device = <&nss0 1 2>; };
+	};
+};
+
+#define CR1000A_WCSS_ZONE(zone, name)					\
+&{/thermal-zones/zone} {						\
+	polling-delay = <2000>;						\
+	trips { CR1000A_PASSIVE(name); };				\
+	cooling-maps {							\
+		map0 { trip = <&name##_warm>; cooling-device = <&wifi 0 50>; }; \
+		map1 { trip = <&name##_hot>; cooling-device = <&wifi 50 80>; }; \
+	};								\
+}
+
+CR1000A_WCSS_ZONE(wcss-phya0-thermal, wcss_a0);
+CR1000A_WCSS_ZONE(wcss-phya1-thermal, wcss_a1);
+CR1000A_WCSS_ZONE(wcss-phyb0-thermal, wcss_b0);
+CR1000A_WCSS_ZONE(wcss-phyb1-thermal, wcss_b1);
+
+/ {
+	thermal-zones {
+		wifi-6g-thermal {
+			polling-delay-passive = <2000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&qcn9074 0>;
+
+			trips {
+				CR1000A_PASSIVE(wifi_6g);
+			};
+
+			cooling-maps {
+				map0 { trip = <&wifi_6g_warm>; cooling-device = <&qcn9074 0 50>; };
+				map1 { trip = <&wifi_6g_hot>; cooling-device = <&qcn9074 50 80>; };
+			};
+		};
+	};
+};
+
+/*
+ * Crash log in RAM. Restart drops PS_HOLD, which the PMIC turns into a warm
+ * reset that keeps DDR powered, as the stock kernel does; the PSCI reset is
+ * a cold one and leaves this region as noise. 1 MB just below nss-pool,
+ * which nothing in the boot chain touches.
+ */
+&{/soc@0} {
+	restart@4ab000 {
+		compatible = "qcom,pshold";
+		reg = <0x004ab000 0x4>;
+		qcom,warm-restart;
+	};
+};
+
+&{/reserved-memory} {
+	ramoops@bcf00000 {
+		compatible = "ramoops";
+		reg = <0x0 0xbcf00000 0x0 0x100000>;
+		record-size = <0x20000>;
+		console-size = <0x40000>;
+		ecc-size = <16>;
+	};
+};
