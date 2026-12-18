@@ -260,6 +260,12 @@ static bool otto_vlan_port_unaware(struct otto_dsa_priv *priv, int port)
 /* A VLAN-unaware bridge forwards the tags of a frame as they are */
 void otto_vlan_port_commit_tags(struct otto_dsa_priv *priv, int port)
 {
+	/* Under the 802.1Q tagger the tag status must stay VLAN-table-driven */
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q) {
+		regmap_write(priv->map, priv->vlan->port_tag_ctrl + (port << 2), 0);
+		return;
+	}
+
 	if (priv->ports[port].qinq && !otto_vlan_port_unaware(priv, port)) {
 		priv->vlan->port_qinq_set(priv, port, true);
 		return;
