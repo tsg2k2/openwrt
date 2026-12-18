@@ -1,0 +1,34 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] power: reset: msm: optional warm restart ahead of PSCI
+
+On IPQ807x the PSCI SYSTEM_RESET is a cold reset: DDR loses power and
+a ramoops region reads back as noise. Dropping PS_HOLD instead makes
+the PMIC do a warm reset that keeps DDR content, which is how the
+vendor kernel restarts these boards.
+
+With "qcom,warm-restart" on the pshold node, register the restart
+handler above PSCI and leave power-off alone.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/power/reset/msm-poweroff.c
++++ b/drivers/power/reset/msm-poweroff.c
+@@ -29,6 +29,18 @@
+ 	if (IS_ERR(msm_ps_hold))
+ 		return PTR_ERR(msm_ps_hold);
+ 
++	/*
++	 * "qcom,warm-restart": the PMIC turns a PS_HOLD drop into a warm
++	 * reset that keeps DDR powered (ramoops survives), where the PSCI
++	 * reset is a cold one. Run ahead of PSCI (129) for restart, and leave
++	 * power-off to PSCI: a PS_HOLD drop would only reset the board.
++	 */
++	if (of_property_read_bool(pdev->dev.of_node, "qcom,warm-restart")) {
++		devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
++					      192, do_msm_poweroff, NULL);
++		return 0;
++	}
++
+ 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
+ 				      128, do_msm_poweroff, NULL);
+ 
