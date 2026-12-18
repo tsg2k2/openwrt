@@ -1,0 +1,25 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: netlink: name the newer cable test result codes
+
+The kernel reports impedance mismatch, noise and "resolution not
+possible" as cable test results, and the uapi header already has the
+codes, but the text lookup stops at the short-circuit codes, so these
+results print as "Unknown".
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/netlink/cable_test.c
++++ b/netlink/cable_test.c
+@@ -73,6 +73,12 @@ static char *nl_code2txt(uint16_t code)
+ 		return "Short within Pair";
+ 	case ETHTOOL_A_CABLE_RESULT_CODE_CROSS_SHORT:
+ 		return "Short to another pair";
++	case ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH:
++		return "Impedance mismatch";
++	case ETHTOOL_A_CABLE_RESULT_CODE_NOISE:
++		return "Noise (TDR not possible)";
++	case ETHTOOL_A_CABLE_RESULT_CODE_RESOLUTION_NOT_POSSIBLE:
++		return "Resolution not possible";
+ 	}
+ }
+ 
