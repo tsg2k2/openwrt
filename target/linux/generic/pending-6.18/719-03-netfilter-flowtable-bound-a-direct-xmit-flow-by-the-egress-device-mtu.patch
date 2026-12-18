@@ -1,0 +1,51 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Date: Tue, 13 Oct 2026 05:10:00 -0400
+Subject: [PATCH] netfilter: flowtable: bound a direct-xmit flow by the egress
+ device MTU
+
+A flow whose forward path ends on a bridge port transmits on that port
+directly, so the per-port MTU check of the classic bridge path
+(is_skb_forwardable) never runs for it. The MTU the fast path checks
+against is the route's, which is the bridge's, so a bridge whose MTU
+is above a port's (a 9000-byte bridge with 1500-byte wireless ports)
+lets the fast path hand the port frames it cannot carry. On a wireless
+port they go on the air above the MSDU limit; a station receives about
+half of them.
+
+Take the smaller of the route MTU and the egress device MTU for a
+direct-xmit flow. An oversize packet then leaves the fast path and the
+classic path drops it at the port, as it does for a bridged frame.
+
+Assisted-by: Claude:claude-fable-5-1
+---
+ net/netfilter/nf_flow_table_core.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -98,6 +98,7 @@
+ {
+ 	struct flow_offload_tuple *flow_tuple = &flow->tuplehash[dir].tuple;
+ 	struct dst_entry *dst = nft_route_dst_fetch(route, dir);
++	struct net_device *dev;
+ 	int i, j = 0;
+ 
+ 	switch (flow_tuple->l3proto) {
+@@ -124,6 +125,17 @@
+ 
+ 	switch (route->tuple[dir].xmit_type) {
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
++		/* The packet leaves on the resolved lower device, not on the
++		 * device the route points at. A bridge port can have a smaller
++		 * MTU than its bridge, and the per-port check of the classic
++		 * path (is_skb_forwardable) does not run here.
++		 */
++		rcu_read_lock();
++		dev = dev_get_by_index_rcu(dev_net(dst->dev),
++					   route->tuple[dir].out.ifindex);
++		if (dev && dev->mtu < flow_tuple->mtu)
++			flow_tuple->mtu = dev->mtu;
++		rcu_read_unlock();
+ 		memcpy(flow_tuple->out.h_dest, route->tuple[dir].out.h_dest,
+ 		       ETH_ALEN);
+ 		memcpy(flow_tuple->out.h_source, route->tuple[dir].out.h_source,
