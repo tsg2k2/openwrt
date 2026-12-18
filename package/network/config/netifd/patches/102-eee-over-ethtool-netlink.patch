@@ -1,0 +1,239 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: netifd: set and read EEE over ethtool netlink
+
+The ETHTOOL_GEEE/SEEE ioctls carry the EEE link modes in one 32-bit
+word. Reading the settings and writing them back through them, as
+"option eee" did, drops every mode above bit 31 from the advertisement:
+2.5G, 5G and 10G EEE. The kernel also logs a warning on each read,
+which the device status did on every call.
+
+Use ETHTOOL_MSG_EEE_SET with only the enabled and tx-lpi attributes,
+which leaves the advertisement alone, and ETHTOOL_MSG_EEE_GET for the
+status.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/system-linux.c
++++ b/system-linux.c
+@@ -2459,34 +2459,167 @@
+ 	ioctl(sock_ioctl, SIOCETHTOOL, &ifr);
+ }
+ 
+-static void
+-system_set_ethtool_eee_settings(struct device *dev, struct device_settings *s)
++/*
++ * EEE goes through ethtool netlink.  The ETHTOOL_GEEE/SEEE ioctls carry the
++ * link modes as one 32-bit word, so a read-modify-write through them drops
++ * every mode above bit 31 (2.5G, 5G and 10G EEE) from the advertisement,
++ * and the kernel warns on each read.  An EEE_SET message carries only the
++ * attributes it changes and leaves the advertisement alone.
++ */
++struct eee_nl_state {
++	bool valid;
++	bool supported;
++	bool enabled;
++	bool tx_lpi;
++	bool active;
++	int pending;
++	int err;
++};
++
++static bool eee_bitset_nonzero(struct nlattr *bitset, int which)
+ {
+-	struct ethtool_eee eeecmd;
+-	struct ifreq ifr = {
+-		.ifr_data = (caddr_t)&eeecmd,
+-	};
++	struct nlattr *tb[ETHTOOL_A_BITSET_MAX + 1];
++	const unsigned char *p;
++	int i, len;
++
++	if (!bitset || nla_parse_nested(tb, ETHTOOL_A_BITSET_MAX, bitset, NULL) < 0 ||
++	    !tb[which])
++		return false;
++
++	p = nla_data(tb[which]);
++	len = nla_len(tb[which]);
++	for (i = 0; i < len; i++)
++		if (p[i])
++			return true;
+ 
+-	/*
+-	 * ETHTOOL_SEEE sets every field, so start from the current settings:
+-	 * a zeroed request would clear the advertisement and turn transmit
+-	 * LPI off, leaving EEE "enabled" but never entering low power idle.
+-	 */
+-	memset(&eeecmd, 0, sizeof(eeecmd));
+-	eeecmd.cmd = ETHTOOL_GEEE;
+-	strncpy(ifr.ifr_name, dev->ifname, sizeof(ifr.ifr_name) - 1);
++	return false;
++}
++
++static int cb_eee_valid(struct nl_msg *msg, void *arg)
++{
++	struct eee_nl_state *st = arg;
++	struct genlmsghdr *ghdr = nlmsg_data(nlmsg_hdr(msg));
++	struct nlattr *tb[ETHTOOL_A_EEE_MAX + 1];
++
++	if (nla_parse(tb, ETHTOOL_A_EEE_MAX, genlmsg_attrdata(ghdr, 0),
++		      genlmsg_attrlen(ghdr, 0), NULL) < 0)
++		return NL_SKIP;
++
++	st->valid = true;
++	/* compact bitset: MASK = supported modes, VALUE = advertised */
++	st->supported = eee_bitset_nonzero(tb[ETHTOOL_A_EEE_MODES_OURS],
++					   ETHTOOL_A_BITSET_MASK);
++	if (tb[ETHTOOL_A_EEE_ENABLED])
++		st->enabled = nla_get_u8(tb[ETHTOOL_A_EEE_ENABLED]);
++	if (tb[ETHTOOL_A_EEE_TX_LPI_ENABLED])
++		st->tx_lpi = nla_get_u8(tb[ETHTOOL_A_EEE_TX_LPI_ENABLED]);
++	if (tb[ETHTOOL_A_EEE_ACTIVE])
++		st->active = nla_get_u8(tb[ETHTOOL_A_EEE_ACTIVE]);
++
++	return NL_OK;
++}
++
++static int cb_eee_ack(struct nl_msg *msg, void *arg)
++{
++	struct eee_nl_state *st = arg;
++
++	st->pending = 0;
++	return NL_STOP;
++}
++
++static int cb_eee_error(struct sockaddr_nl *nla, struct nlmsgerr *nlerr, void *arg)
++{
++	struct eee_nl_state *st = arg;
++
++	st->pending = 0;
++	st->err = nlerr->error;
++	return NL_STOP;
++}
++
++/* ETHTOOL_MSG_EEE_GET fills @st; ETHTOOL_MSG_EEE_SET writes @enable to both
++ * "eee" and "tx-lpi" so that an enabled port really enters low power idle */
++static int system_ethtool_eee(struct device *dev, int cmd, bool enable,
++			      struct eee_nl_state *st)
++{
++	struct nl_msg *msg;
++	struct nlattr *hdr;
++	struct nl_cb *cb;
++	int ret;
++
++	memset(st, 0, sizeof(*st));
++
++	if (!sock_genl || ethtool_family < 0)
++		return -EOPNOTSUPP;
++
++	cb = nl_cb_alloc(NL_CB_DEFAULT);
++	if (!cb)
++		return -ENOMEM;
++
++	msg = nlmsg_alloc();
++	if (!msg) {
++		nl_cb_put(cb);
++		return -ENOMEM;
++	}
++
++	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
++			 0, 0, cmd, 1))
++		goto nomem;
++
++	hdr = nla_nest_start(msg, ETHTOOL_A_EEE_HEADER);
++	if (!hdr ||
++	    nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname) ||
++	    (cmd == ETHTOOL_MSG_EEE_GET &&
++	     nla_put_u32(msg, ETHTOOL_A_HEADER_FLAGS, ETHTOOL_FLAG_COMPACT_BITSETS)))
++		goto nomem;
++	nla_nest_end(msg, hdr);
++
++	if (cmd == ETHTOOL_MSG_EEE_SET &&
++	    (nla_put_u8(msg, ETHTOOL_A_EEE_ENABLED, enable) ||
++	     nla_put_u8(msg, ETHTOOL_A_EEE_TX_LPI_ENABLED, enable)))
++		goto nomem;
++
++	st->pending = 1;
++	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_eee_valid, st);
++	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_eee_ack, st);
++	nl_cb_err(cb, NL_CB_CUSTOM, cb_eee_error, st);
++
++	ret = nl_send_auto_complete(sock_genl, msg);
++	nlmsg_free(msg);
++	if (ret < 0) {
++		nl_cb_put(cb);
++		return ret;
++	}
+ 
+-	if (ioctl(sock_ioctl, SIOCETHTOOL, &ifr) != 0) {
+-		netifd_log_message(L_WARNING, "cannot get eee for device %s", dev->ifname);
+-		return;
++	while (st->pending > 0) {
++		ret = nl_recvmsgs(sock_genl, cb);
++		if (ret < 0) {
++			st->pending = 0;
++			st->err = ret;
++		}
+ 	}
++	nl_cb_put(cb);
++
++	if (st->err)
++		return st->err;
++
++	return (cmd == ETHTOOL_MSG_EEE_GET && !st->valid) ? -EOPNOTSUPP : 0;
+ 
+-	eeecmd.cmd = ETHTOOL_SEEE;
+-	eeecmd.eee_enabled = s->eee;
+-	eeecmd.tx_lpi_enabled = s->eee;
++nomem:
++	nlmsg_free(msg);
++	nl_cb_put(cb);
++	return -ENOMEM;
++}
++
++static void
++system_set_ethtool_eee_settings(struct device *dev, struct device_settings *s)
++{
++	struct eee_nl_state st;
++	int ret;
+ 
+-	if (ioctl(sock_ioctl, SIOCETHTOOL, &ifr) != 0)
+-		netifd_log_message(L_WARNING, "cannot set eee %d for device %s", s->eee, dev->ifname);
++	ret = system_ethtool_eee(dev, ETHTOOL_MSG_EEE_SET, s->eee, &st);
++	if (ret)
++		netifd_log_message(L_WARNING, "cannot set eee %d for device %s: %s",
++				   s->eee, dev->ifname, strerror(ret < 0 ? -ret : ret));
+ }
+ 
+ /* Downshift count turned on by "option downshift 1"; the PHY default on
+@@ -2567,25 +2700,19 @@
+ 		[MASTER_SLAVE_STATE_ERR] = "error",
+ 	};
+ 	uint8_t cfg, state;
+-	struct ethtool_eee eeecmd;
+-	struct ifreq ifr = {
+-		.ifr_data = (caddr_t)&eeecmd,
+-	};
++	struct eee_nl_state eee;
+ 	__u16 edpd;
+ 	__u8 ds;
+ 	void *c, *d;
+ 
+ 	c = blobmsg_open_table(b, "phy-features");
+ 
+-	memset(&eeecmd, 0, sizeof(eeecmd));
+-	eeecmd.cmd = ETHTOOL_GEEE;
+-	strncpy(ifr.ifr_name, dev->ifname, sizeof(ifr.ifr_name) - 1);
+-
+-	if (!ioctl(sock_ioctl, SIOCETHTOOL, &ifr) && eeecmd.supported) {
++	if (!system_ethtool_eee(dev, ETHTOOL_MSG_EEE_GET, false, &eee) &&
++	    eee.supported) {
+ 		d = blobmsg_open_table(b, "eee");
+-		blobmsg_add_u8(b, "enabled", !!eeecmd.eee_enabled);
+-		blobmsg_add_u8(b, "tx_lpi", !!eeecmd.tx_lpi_enabled);
+-		blobmsg_add_u8(b, "active", !!eeecmd.eee_active);
++		blobmsg_add_u8(b, "enabled", eee.enabled);
++		blobmsg_add_u8(b, "tx_lpi", eee.tx_lpi);
++		blobmsg_add_u8(b, "active", eee.active);
+ 		blobmsg_close_table(b, d);
+ 	}
+ 
