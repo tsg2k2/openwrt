@@ -1,0 +1,42 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: read the PHY label from firmware
+
+Read the firmware node's "label" property into phydev->label before the
+driver probes, so a driver can name what it registers after the port
+the PHY serves, as the board labels it.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/phy_device.c
++++ b/drivers/net/phy/phy_device.c
+@@ -3576,6 +3576,10 @@
+ 	/* Deassert the reset signal */
+ 	phy_device_reset(phydev, 0);
+ 
++	/* Read before the driver probes, so it can name what it registers */
++	if (device_property_read_string(dev, "label", &phydev->label))
++		phydev->label = NULL;
++
+ 	if (phydev->drv->probe) {
+ 		err = phydev->drv->probe(phydev);
+ 		if (err)
+--- a/include/linux/phy.h
++++ b/include/linux/phy.h
+@@ -576,6 +576,8 @@
+  * @wol_enabled: Set to true if the PHY or the attached MAC have Wake-on-LAN
+  * 		 enabled.
+  * @is_genphy_driven: PHY is driven by one of the generic PHY drivers
++ * @label: The board's name for the port this PHY serves, from the firmware
++ *	   node's "label" property, or NULL
+  * @state: State of the PHY for management purposes
+  * @dev_flags: Device-specific flags used by the PHY driver.
+  *
+@@ -665,6 +667,8 @@
+ 	u32 phyindex;
+ 	u32 phy_id;
+ 
++	const char *label;
++
+ 	struct phy_c45_device_ids c45_ids;
+ 	unsigned is_c45:1;
+ 	unsigned is_internal:1;

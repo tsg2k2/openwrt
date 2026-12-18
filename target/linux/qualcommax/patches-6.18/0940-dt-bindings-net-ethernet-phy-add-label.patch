@@ -1,0 +1,23 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: dt-bindings: net: ethernet-phy: add label
+
+A board with several PHYs has no way to say which port each one serves,
+so whatever the PHY registers, such as a temperature sensor, is known
+only by its MDIO address. Allow the generic label property for that.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/Documentation/devicetree/bindings/net/ethernet-phy.yaml
++++ b/Documentation/devicetree/bindings/net/ethernet-phy.yaml
+@@ -59,6 +59,11 @@
+   interrupts:
+     maxItems: 1
+ 
++  label:
++    description:
++      The board's name for the port this PHY serves, such as the text on
++      its jack. Operating systems use it to name the PHY's sensors.
++
+   max-speed:
+     enum:
+       - 10

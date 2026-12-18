@@ -1,0 +1,31 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: name a PHY LED by its label
+
+PHY LEDs are named "<mdio device>:<color>:<function>", so the LED on a
+board's lan1 jack is "realtek-mdio-1:03:white:lan" and says nothing of
+the port. When the device tree gives the LED a label, use it as the
+whole name, as the LED core does for a label without a device name.
+LEDs without a label keep the device name.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/phy_device.c
++++ b/drivers/net/phy/phy_device.c
+@@ -3418,9 +3418,15 @@
+ 	cdev->hw_control_get_device = phy_led_hw_control_get_device;
+ #endif
+ 	cdev->max_brightness = 1;
+-	init_data.devicename = dev_name(&phydev->mdio.dev);
++	/* A label names the LED as the board knows it, such as the port it
++	 * sits on, so take it as it is; otherwise the PHY's device name
++	 * keeps the LEDs of several PHYs apart.
++	 */
++	if (!of_property_present(led, "label")) {
++		init_data.devicename = dev_name(&phydev->mdio.dev);
++		init_data.devname_mandatory = true;
++	}
+ 	init_data.fwnode = of_fwnode_handle(led);
+-	init_data.devname_mandatory = true;
+ 
+ 	err = led_classdev_register_ext(dev, cdev, &init_data);
+ 	if (err)
