@@ -1,0 +1,28 @@
+# Build configuration of the CR1000A NSS WiFi offload images.
+#   cp cr1000a-nss.diffconfig .config && make defconfig
+# SLUB debugging is built in but off; boot with slub_debug=FZPU to turn it on.
+CONFIG_TARGET_qualcommax=y
+CONFIG_TARGET_qualcommax_ipq807x=y
+CONFIG_TARGET_qualcommax_ipq807x_DEVICE_verizon_cr1000a=y
+CONFIG_ATH_USER_REGD=y
+# CONFIG_DROPBEAR_ECDSA is not set
+CONFIG_KERNEL_ARM64_BRBE=y
+CONFIG_KERNEL_ARM_PMU=y
+CONFIG_KERNEL_ARM_PMUV3=y
+CONFIG_KERNEL_DETECT_HUNG_TASK=y
+CONFIG_KERNEL_HARDLOCKUP_DETECTOR=y
+CONFIG_KERNEL_PERF_EVENTS=y
+CONFIG_KERNEL_SLUB_DEBUG=y
+CONFIG_KERNEL_SOFTLOCKUP_DETECTOR=y
+CONFIG_KERNEL_STACKDEPOT_MAX_FRAMES=64
+# CONFIG_LIBCURL_SMTP is not set
+CONFIG_PACKAGE_ATH_DFS=y
+CONFIG_PACKAGE_ip-full=y
+# CONFIG_PACKAGE_ip-tiny is not set
+CONFIG_PACKAGE_iperf3=y
+CONFIG_PACKAGE_kmod-ath=y
+CONFIG_PACKAGE_kmod-lib-crc-itu-t=y
+CONFIG_PACKAGE_kmod-phy-aquantia=y
+CONFIG_PACKAGE_libatomic=y
+CONFIG_PACKAGE_libiperf3=y
+CONFIG_PACKAGE_tcpdump=y
