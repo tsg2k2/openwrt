@@ -1,0 +1,92 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: selftests: loopback frame addresses on a DSA user port
+
+The loopback tests send to the device's own address, and set no source
+address at all, so the frames carry whatever the new buffer held. A
+DSA switch keeps the host's address on its CPU port: a frame the CPU
+sends to it is turned back before the user port, and none of the
+frame tests sees a frame come back.
+
+Send from the device's own address everywhere, and on a DSA user port
+to a locally administered address derived from it, which the switch
+floods out of the port and takes back in from the loop.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/net/core/selftests.c
++++ b/net/core/selftests.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <linux/phy.h>
++#include <net/dsa.h>
+ #include <net/selftests.h>
+ #include <net/tcp.h>
+ #include <net/udp.h>
+@@ -343,19 +344,42 @@
+ 	return phy_loopback(ndev->phydev, false, 0);
+ }
+ 
++/* The frames go out from the device's own address. A DSA switch keeps that
++ * address on its CPU port and turns a frame sent to it back to the CPU before
++ * the user port, so there the frames go to a locally administered address
++ * instead, which the switch floods out of the port and, looped, back in.
++ */
++static void net_test_lb_addrs(struct net_device *ndev,
++			      struct net_packet_attrs *attr, u8 *dst)
++{
++	attr->src = ndev->dev_addr;
++	attr->dst = ndev->dev_addr;
++
++	if (!IS_REACHABLE(CONFIG_NET_DSA) || !dsa_user_dev_check(ndev))
++		return;
++
++	ether_addr_copy(dst, ndev->dev_addr);
++	dst[0] |= 0x02;
++	if (ether_addr_equal(dst, ndev->dev_addr))
++		dst[0] ^= 0x04;
++	attr->dst = dst;
++}
++
+ static int net_test_phy_loopback_udp(struct net_device *ndev)
+ {
+ 	struct net_packet_attrs attr = { };
++	u8 dst[ETH_ALEN];
+ 
+-	attr.dst = ndev->dev_addr;
++	net_test_lb_addrs(ndev, &attr, dst);
+ 	return __net_test_loopback(ndev, &attr);
+ }
+ 
+ static int net_test_phy_loopback_udp_mtu(struct net_device *ndev)
+ {
+ 	struct net_packet_attrs attr = { };
++	u8 dst[ETH_ALEN];
+ 
+-	attr.dst = ndev->dev_addr;
++	net_test_lb_addrs(ndev, &attr, dst);
+ 	attr.max_size = ndev->mtu;
+ 	return __net_test_loopback(ndev, &attr);
+ }
+@@ -363,8 +387,9 @@
+ static int net_test_phy_loopback_tcp(struct net_device *ndev)
+ {
+ 	struct net_packet_attrs attr = { };
++	u8 dst[ETH_ALEN];
+ 
+-	attr.dst = ndev->dev_addr;
++	net_test_lb_addrs(ndev, &attr, dst);
+ 	attr.tcp = true;
+ 	return __net_test_loopback(ndev, &attr);
+ }
+@@ -398,8 +423,9 @@
+ static int net_test_phy_loopback_tcp_bad_csum(struct net_device *ndev)
+ {
+ 	struct net_packet_attrs attr = { };
++	u8 dst[ETH_ALEN];
+ 
+-	attr.dst = ndev->dev_addr;
++	net_test_lb_addrs(ndev, &attr, dst);
+ 	attr.tcp = true;
+ 	attr.bad_csum = true;
+ 	return __net_test_loopback(ndev, &attr);
