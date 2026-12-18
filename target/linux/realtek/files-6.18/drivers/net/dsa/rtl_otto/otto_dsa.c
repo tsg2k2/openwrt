@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/bitfield.h>
 #include <linux/bitops.h>
+#include <linux/dsa/8021q.h>
 #include <linux/etherdevice.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
@@ -35,6 +37,10 @@
 #include "otto_tc.h"
 #include "otto_vlan.h"
 
+/* 93xx registers used by the tag_8021q support below */
+#define RTL930X_L2_CPU_PORT_CTRL		(0xc70c)
+#define RTL930X_VLAN_PORT_TAG_CTRL(port)	(0xce24 + ((port) << 2))
+
 int rtl83xx_port_is_under(const struct net_device *dev, struct otto_dsa_priv *priv)
 {
 	/* Is the lower network device a DSA user network device of our RTL930X-switch?
@@ -63,10 +69,13 @@ static enum dsa_tag_protocol otto_dsa_get_tag_protocol(struct dsa_switch *ds,
 						       int port,
 						       enum dsa_tag_protocol mprot)
 {
-	/* The switch does not tag the frames, instead internally the header
-	 * structure for each packet is tagged accordingly.
+	struct otto_dsa_priv *priv = ds->priv;
+
+	/* The default OTTO protocol uses the inline silicon CPU tag; the
+	 * external-CPU 93xx topologies can switch to 802.1Q-based tagging
+	 * at runtime (see otto_dsa_93xx_change_tag_protocol).
 	 */
-	return DSA_TAG_PROTO_RTL_OTTO;
+	return priv->tag_proto ?: DSA_TAG_PROTO_RTL_OTTO;
 }
 
 static void otto_dsa_83xx_mc_pmasks_setup(struct otto_dsa_priv *priv)
@@ -206,6 +215,11 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
 
 	pr_info("%s called\n", __func__);
 
+	/* Nonzero bridge numbers are a tag_8021q prerequisite: bridge VID 0
+	 * is reserved and would collide with the first standalone VID.
+	 */
+	ds->max_num_bridges = DSA_TAG_8021Q_MAX_NUM_BRIDGES;
+
 	/* Disable all ports except CPU port */
 	for (int i = 0; i < ds->num_ports; i++)
 		priv->ports[i].enable = false;
@@ -257,10 +271,13 @@ static int otto_dsa_port_enable(struct dsa_switch *ds, int port, struct phy_devi
 {
 	struct otto_dsa_priv *priv = ds->priv;
 
-	pr_debug("%s: %x %d", __func__, (u32)priv, port);
+	pr_debug("%s: %p %d", __func__, priv, port);
 	priv->ports[port].enable = true;
 
-	if (priv->ports[port].qinq)
+	/* under the 802.1Q tagger the tag status must stay VLAN-table-driven */
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q)
+		regmap_write(priv->map, RTL930X_VLAN_PORT_TAG_CTRL(port), 0);
+	else if (priv->ports[port].qinq)
 		priv->r->vlan_port_qinq_set(priv, port, true);
 	else
 		priv->r->vlan_port_keep_tag_set(priv, port, 0, 1);
@@ -281,7 +298,7 @@ static void otto_dsa_port_disable(struct dsa_switch *ds, int port)
 {
 	struct otto_dsa_priv *priv = ds->priv;
 
-	pr_debug("%s %x: %d", __func__, (u32)priv, port);
+	pr_debug("%s %p: %d", __func__, priv, port);
 	/* you can only disable user ports */
 	if (!dsa_is_user_port(ds, port))
 		return;
@@ -345,13 +362,185 @@ static void otto_dsa_update_port_member(struct otto_dsa_priv *priv, int port,
 		priv->r->traffic_set(priv, port, port_mask);
 }
 
+/* 802.1Q-based CPU tagging (tag_8021q) for external-CPU 93xx topologies.
+ *
+ * Each user port's standalone VID has the port (untagged, and as forced
+ * PVID for ALL ingress traffic, tagged or not) and the CPU port (tagged)
+ * as members: CPU-bound frames carry their source port's VID and directed
+ * TX is confined by VLAN membership. Bridge VIDs span the bridged ports.
+ * The silicon CPU-port designation (inline 0x8899 tag insertion) is
+ * disabled while this mode is active.
+ */
+/* Egress tag status of every port is forced by otto_dsa_port_enable()
+ * (outer UNTAG, inner TAGGED), which suits the inline-CPU-tag model but
+ * overrides the VLAN table. tag_8021q needs table-driven tagging (the
+ * INTERNAL tag status, value 0): the CPU port emits each frame tagged
+ * with its source port's VID and user ports stay untagged via the
+ * per-VLAN untag sets.
+ */
+static void otto_dsa_93xx_set_tag_sts(struct dsa_switch *ds, bool internal)
+{
+	struct otto_dsa_priv *priv = ds->priv;
+	struct dsa_port *dp;
+
+	dsa_switch_for_each_available_port(dp, ds) {
+		if (internal)
+			regmap_write(priv->map, RTL930X_VLAN_PORT_TAG_CTRL(dp->index), 0);
+		else
+			priv->r->vlan_port_keep_tag_set(priv, dp->index, 0, 1);
+	}
+
+	if (internal)
+		regmap_write(priv->map, RTL930X_VLAN_PORT_TAG_CTRL(priv->r->cpu_port), 0);
+	else
+		priv->r->vlan_port_keep_tag_set(priv, priv->r->cpu_port, 0, 1);
+}
+
+static int otto_dsa_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
+				       u16 flags)
+{
+	struct otto_dsa_priv *priv = ds->priv;
+	struct otto_vlan_info info;
+
+	if (vid >= MAX_VLANS)
+		return -EINVAL;
+
+	mutex_lock(&priv->reg_mutex);
+
+	priv->r->vlan_tables_read(vid, &info);
+
+	if (!info.member_ports) {
+		info.fid = 0;
+		info.hash_mc_fid = false;
+		info.hash_uc_fid = false;
+		info.profile_id = 0;
+	}
+
+	if (info.untagged_ports & ~info.member_ports)
+		info.untagged_ports = 0;
+
+	info.member_ports |= BIT_ULL(port);
+	if (flags & BRIDGE_VLAN_INFO_UNTAGGED)
+		info.untagged_ports |= BIT_ULL(port);
+	else
+		info.untagged_ports &= ~BIT_ULL(port);
+
+	priv->r->vlan_set_untagged(vid, info.untagged_ports);
+	priv->r->vlan_set_tagged(vid, &info);
+
+	/* Classify ALL ingress traffic (including already-tagged frames)
+	 * to the tagging PVID so the CPU-bound copy always carries the
+	 * source port's VID as its outer tag; a user tag is preserved as
+	 * payload underneath, like a VLAN-unaware switch.
+	 */
+	if ((flags & BRIDGE_VLAN_INFO_PVID) && port != priv->r->cpu_port) {
+		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_INNER, vid);
+		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, vid);
+		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_INNER,
+						PBVLAN_MODE_ALL_PKT);
+		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_OUTER,
+						PBVLAN_MODE_ALL_PKT);
+		priv->ports[port].pvid = vid;
+	}
+
+	mutex_unlock(&priv->reg_mutex);
+
+	return 0;
+}
+
+static int otto_dsa_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
+{
+	struct otto_dsa_priv *priv = ds->priv;
+	struct otto_vlan_info info;
+
+	if (vid >= MAX_VLANS)
+		return -EINVAL;
+
+	mutex_lock(&priv->reg_mutex);
+
+	priv->r->vlan_tables_read(vid, &info);
+
+	info.member_ports &= ~BIT_ULL(port);
+	info.untagged_ports &= ~BIT_ULL(port);
+
+	priv->r->vlan_set_untagged(vid, info.untagged_ports);
+	priv->r->vlan_set_tagged(vid, &info);
+
+	/* Deleting the port's tagging PVID (protocol switch back to the
+	 * inline CPU tag): restore the OTTO-era ingress classification.
+	 */
+	if (priv->ports[port].pvid == vid && port != priv->r->cpu_port) {
+		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_INNER, 0);
+		priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, 0);
+		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_INNER,
+						PBVLAN_MODE_UNTAG_AND_PRITAG);
+		priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_OUTER,
+						PBVLAN_MODE_UNTAG_AND_PRITAG);
+		priv->ports[port].pvid = 0;
+	}
+
+	mutex_unlock(&priv->reg_mutex);
+
+	return 0;
+}
+
+static int otto_dsa_93xx_change_tag_protocol(struct dsa_switch *ds,
+					     enum dsa_tag_protocol proto)
+{
+	struct otto_dsa_priv *priv = ds->priv;
+	enum dsa_tag_protocol old = priv->tag_proto;
+	int err;
+
+	if (proto == (priv->tag_proto ?: DSA_TAG_PROTO_RTL_OTTO))
+		return 0;
+
+	switch (proto) {
+	case DSA_TAG_PROTO_RTL_OTTO:
+		/* Re-enable the inline CPU tag first so OTTO directed TX
+		 * works as soon as DSA swaps the tagger; the tag_8021q
+		 * VLANs and forced PVIDs are unwound by the vlan_del
+		 * callbacks. The rtl930x-spi conduit watchdog keys off
+		 * the active tagger and resumes re-asserting this bit.
+		 */
+		regmap_set_bits(priv->map, RTL930X_L2_CPU_PORT_CTRL, BIT(0));
+		dsa_tag_8021q_unregister(ds);
+		otto_dsa_93xx_set_tag_sts(ds, false);
+		break;
+	case DSA_TAG_PROTO_RTL_OTTO_8021Q:
+		/* The tagger first: registering adds every port's tag_8021q VLAN, and
+		 * otto_dsa_commit_pvid() programs a PVID only under this tagger. Set after,
+		 * no port got its PVID -- bridge members recovered it on joining a bridge,
+		 * a standalone port never did: its frames reached the CPU untagged and the
+		 * tagger dropped them.
+		 */
+		priv->tag_proto = proto;
+		err = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+		if (err) {
+			priv->tag_proto = old;
+			return err;
+		}
+		/* Stop inserting the inline CPU tag; CPU-bound frames now
+		 * carry the tag_8021q VID of their source port instead.
+		 */
+		otto_dsa_93xx_set_tag_sts(ds, true);
+		regmap_clear_bits(priv->map, RTL930X_L2_CPU_PORT_CTRL, BIT(0));
+		break;
+	default:
+		return -EPROTONOSUPPORT;
+	}
+
+	priv->tag_proto = proto;
+
+	return 0;
+}
+
 static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa_bridge bridge,
 				     bool *tx_fwd_offload, struct netlink_ext_ack *extack)
 {
 	struct otto_dsa_priv *priv = ds->priv;
 	u16 proto = ETH_P_8021Q;
 
-	pr_debug("%s %x: %d", __func__, (u32)priv, port);
+	pr_debug("%s %p: %d", __func__, priv, port);
 
 	br_vlan_get_proto(bridge.dev, &proto);
 	if (proto != ETH_P_8021Q && (proto != ETH_P_8021AD || !priv->r->vlan_port_qinq_set)) {
@@ -385,6 +574,10 @@ static int otto_dsa_port_bridge_join(struct dsa_switch *ds, int port, struct dsa
 
 	mutex_unlock(&priv->reg_mutex);
 
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q)
+		return dsa_tag_8021q_bridge_join(ds, port, bridge,
+						 tx_fwd_offload, extack);
+
 	return 0;
 }
 
@@ -392,7 +585,7 @@ static void otto_dsa_port_bridge_leave(struct dsa_switch *ds, int port, struct d
 {
 	struct otto_dsa_priv *priv = ds->priv;
 
-	pr_debug("%s %x: %d", __func__, (u32)priv, port);
+	pr_debug("%s %p: %d", __func__, priv, port);
 
 	mutex_lock(&priv->reg_mutex);
 
@@ -415,6 +608,9 @@ static void otto_dsa_port_bridge_leave(struct dsa_switch *ds, int port, struct d
 	otto_stp_port_non_cist_states_set(priv, port, BR_STATE_FORWARDING);
 
 	mutex_unlock(&priv->reg_mutex);
+
+	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q)
+		dsa_tag_8021q_bridge_leave(ds, port, bridge);
 }
 
 static int otto_dsa_port_vlan_protocol(struct dsa_switch *ds, int port, u16 proto,
@@ -608,6 +804,9 @@ const struct dsa_switch_ops rtldsa_83xx_switch_ops = {
 
 const struct dsa_switch_ops rtldsa_93xx_switch_ops = {
 	.get_tag_protocol	= otto_dsa_get_tag_protocol,
+	.change_tag_protocol	= otto_dsa_93xx_change_tag_protocol,
+	.tag_8021q_vlan_add	= otto_dsa_tag_8021q_vlan_add,
+	.tag_8021q_vlan_del	= otto_dsa_tag_8021q_vlan_del,
 	.setup			= otto_dsa_93xx_setup,
 
 	.phylink_get_caps	= otto_mac_phylink_get_caps,
@@ -648,6 +847,9 @@ const struct dsa_switch_ops rtldsa_93xx_switch_ops = {
 	.port_fdb_add		= otto_fdb_port_add,
 	.port_fdb_del		= otto_fdb_port_del,
 	.port_fdb_dump		= otto_fdb_port_dump,
+
+	.port_mdb_add		= otto_fdb_port_mdb_add,
+	.port_mdb_del		= otto_fdb_port_mdb_del,
 
 	.port_mirror_add	= otto_mirror_port_add,
 	.port_mirror_del	= otto_mirror_port_del,

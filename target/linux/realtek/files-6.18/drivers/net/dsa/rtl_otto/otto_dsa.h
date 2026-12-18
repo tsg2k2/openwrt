@@ -600,6 +600,7 @@ struct otto_dsa_priv {
 	struct dsa_switch *ds;
 	struct device *dev;
 	u16 family_id;
+	enum dsa_tag_protocol tag_proto;
 	struct otto_dsa_port ports[OTTO_DSA_MAX_PORTS];
 	struct regmap *map;
 	struct mutex reg_mutex;		/* Mutex for individual register manipulations */

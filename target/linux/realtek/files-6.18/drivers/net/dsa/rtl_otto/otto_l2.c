@@ -150,7 +150,12 @@ void otto_l2_write(struct otto_dsa_priv *priv, int idx, struct otto_l2_entry *e)
 
 static int otto_l2_hash_index(u32 key, int slot)
 {
-	return slot > 3 ? ((key >> 14) & 0xffff) | (slot & 3) : ((key << 2) | slot) & 0xffff;
+	/* Slots 4-7 are slots 0-3 of the block-1 hash, which lives in the high
+	 * half of the key.  The slot has to REPLACE the low two bits, so clear
+	 * them first: OR-ing into (key >> 14) leaves a stale bit set whenever
+	 * the key already had one there, which aliases onto another entry.
+	 */
+	return slot > 3 ? (((key >> 16) << 2) | (slot & 3)) : ((key << 2) | slot) & 0xffff;
 }
 
 /* The readers return the seed of an entry in the low 60 bits */

@@ -591,6 +591,16 @@ static void otto_qos_930x_set_scheduling_queue_weights(struct otto_dsa_priv *pri
 
 	dsa_switch_for_each_user_port(dp, priv->ds)
 		otto_qos_queue_sched_reset(priv, dp->index);
+
+	/* The CPU port schedules through these queues whenever the silicon
+	 * CPU-port designation (which bypasses the scheduler) is off, e.g.
+	 * under the 802.1Q tagger; leaving them at silicon defaults caps
+	 * the to-CPU aggregate at about a gigabit.
+	 */
+	for (int q = 0; q < 12; q++)
+		regmap_write(priv->map, RTL930X_SCHED_PORT_Q_CTRL_SET1(priv->r->cpu_port, q),
+			     FIELD_PREP(RTL930X_SCHED_Q_WEIGHT,
+					otto_qos_default_queue_weights[q < 8 ? q : 7]));
 }
 
 static void otto_qos_930x_set_fc_thresholds(struct otto_dsa_priv *priv)
