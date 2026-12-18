@@ -1,0 +1,216 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: recycle monitor status buffers in place
+
+Outside monitor mode and pktlog the only consumer of a monitor status buffer is
+the station stats parse. The reap loop unmapped each buffer, took it out of the
+idr, allocated, poisoned and mapped a replacement, allocated an idr id for it,
+and freed the old one after parsing -- per PPDU, on every radio. Parse the buffer
+in the reap loop instead, clear its DONE tag, hand it back to the device and
+re-post the same buffer and cookie. The tail-guard and shinfo checks still run on
+every buffer, and a damaged one still takes the leak-and-replace path.
+
+The recycle syncs only what it touches: the MAC's DP_RX_BUFFER_SIZE window and
+the last 128 bytes of the mapping (the guard byte), about 2.2 KB per direction
+instead of 4.2 KB. ath11k_dp_rx_mon_buf_done() uses the same partial sync; the
+overrun forensics sync the whole mapping before they scan the band.
+
+soc_dp_stats: "Mon status recycled".
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -920,6 +920,7 @@
+ 	 * past the area it was given. Without the guard that write lands on the buffer's
+ 	 * own skb_shared_info, and the next free faults inside skb_release_data(). */
+ 	atomic_t mon_status_overrun;
++	atomic_t mon_status_recycled;	/* status buffers parsed and re-posted in place */
+ 	/* monitor-status buffers whose skb_shared_info failed a sanity check on the way
+ 	 * out of the reap loop. Distinct from mon_status_overrun: the guard band was
+ 	 * INTACT, so nothing ran past this buffer's own tail -- something wrote at the
+--- a/drivers/net/wireless/ath/ath11k/debugfs.c
++++ b/drivers/net/wireless/ath/ath11k/debugfs.c
+@@ -689,6 +689,8 @@
+ 			 atomic_read(&soc_stats->mon_status_foreign_cookie));
+ 	len += scnprintf(buf + len, size - len, "RXDMA err foreign cookie: %d\n",
+ 			 atomic_read(&soc_stats->rxdma_err_foreign_cookie));
++	len += scnprintf(buf + len, size - len, "Mon status recycled: %d\n",
++			 atomic_read(&soc_stats->mon_status_recycled));
+ 	len += scnprintf(buf + len, size - len, "Mon status overrun: %d\n",
+ 			 atomic_read(&soc_stats->mon_status_overrun));
+ 	len += scnprintf(buf + len, size - len, "Mon status bad shinfo: %d\n",
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -3117,6 +3117,41 @@
+ 	}
+ }
+ 
++/* ★ PARTIAL SYNC OF A MONITOR-STATUS BUFFER. The buffer is mapped
++ * as skb->len + tailroom, ~4.2 KB: the MAC's DP_RX_BUFFER_SIZE window (the size the status
++ * ring is configured with, and the bound ath11k_hal_rx_parse_mon_status() walks to) plus the
++ * 2 KB ATH11K_MON_STATUS_GUARD band. On the reap/recycle path the CPU reads only the window
++ * (the status TLVs) and the guard's LAST byte, and writes only the first TLV header (the DONE
++ * tag clear). So sync exactly those: the window, and the last
++ * ATH11K_MON_STATUS_SYNC_TAIL bytes of the mapping (one DMA-alignment unit holding the guard
++ * byte) -- ~2.1 KB per direction instead of ~4.2 KB. The rest of the band is never read here
++ * except by the overrun forensics, which sync the whole mapping first; the CPU never writes
++ * it after the dma_map at allocation, so it holds no dirty line to write back over the MAC.
++ * A path that unmaps the buffer still gets the full sync from dma_unmap_single(). */
++#define ATH11K_MON_STATUS_SYNC_TAIL	128u
++static_assert(ATH11K_MON_STATUS_SYNC_TAIL <= ATH11K_MON_STATUS_GUARD,
++	      "the tail sync must stay inside the guard band");
++
++static void ath11k_dp_rx_mon_status_sync(struct ath11k_base *ab, struct sk_buff *skb,
++					 dma_addr_t paddr, bool for_device)
++{
++	size_t full = skb->len + skb_tailroom(skb);
++	size_t win = min_t(size_t, DP_RX_BUFFER_SIZE, full);
++	size_t tail = min_t(size_t, ATH11K_MON_STATUS_SYNC_TAIL, full - win);
++
++	if (for_device) {
++		dma_sync_single_range_for_device(ab->dev, paddr, 0, win, DMA_FROM_DEVICE);
++		if (tail)
++			dma_sync_single_range_for_device(ab->dev, paddr, full - tail, tail,
++							 DMA_FROM_DEVICE);
++	} else {
++		dma_sync_single_range_for_cpu(ab->dev, paddr, 0, win, DMA_FROM_DEVICE);
++		if (tail)
++			dma_sync_single_range_for_cpu(ab->dev, paddr, full - tail, tail,
++						      DMA_FROM_DEVICE);
++	}
++}
++
+ static enum dp_mon_status_buf_state
+ ath11k_dp_rx_mon_buf_done(struct ath11k_base *ab, struct hal_srng *srng,
+ 			  struct dp_rxdma_ring *rx_ring)
+@@ -3146,9 +3181,7 @@
+ 		return DP_MON_STATUS_NO_DMA;
+ 
+ 	rxcb = ATH11K_SKB_RXCB(skb);
+-	dma_sync_single_for_cpu(ab->dev, rxcb->paddr,
+-				skb->len + skb_tailroom(skb),
+-				DMA_FROM_DEVICE);
++	ath11k_dp_rx_mon_status_sync(ab, skb, rxcb->paddr, false);	/* reads the TLV head only */
+ 
+ 	tlv = (struct hal_tlv_hdr *)skb->data;
+ 	if (FIELD_GET(HAL_TLV_HDR_TAG, tlv->tl) != HAL_RX_STATUS_BUFFER_DONE)
+@@ -3157,6 +3190,45 @@
+ 	return DP_MON_STATUS_REPLINISH;
+ }
+ 
++/* Parse one monitor status buffer for station stats while the reap loop still
++ * owns it, so the buffer can go straight back to the ring (see the reap loop):
++ * the non-monitor subset of ath11k_dp_rx_process_mon_status().
++ */
++static void ath11k_dp_rx_mon_status_parse_inplace(struct ath11k *ar,
++						  struct sk_buff *skb)
++{
++	struct ath11k_base *ab = ar->ab;
++	struct hal_rx_mon_ppdu_info *ppdu_info = &ar->dp.mon_data.mon_ppdu_info;
++	enum hal_rx_mon_status hal_status;
++	struct ath11k_peer *peer = NULL, *p;
++
++	memset(ppdu_info, 0, sizeof(*ppdu_info));
++	ppdu_info->peer_id = HAL_INVALID_PEERID;
++	hal_status = ath11k_hal_rx_parse_mon_status(ab, ppdu_info, skb);
++	if (hal_status != HAL_RX_MON_STATUS_PPDU_DONE)
++		return;
++	if (ppdu_info->peer_id == HAL_INVALID_PEERID &&
++	    (!ppdu_info->ast_index || ppdu_info->ast_index == 0xffff))
++		return;
++
++	rcu_read_lock();
++	spin_lock_bh(&ab->base_lock);
++	if (ppdu_info->peer_id != HAL_INVALID_PEERID) {
++		peer = ath11k_peer_find_by_id(ab, ppdu_info->peer_id);
++	} else {
++		list_for_each_entry(p, &ab->peers, list)
++			if (p->hw_peer_id == ppdu_info->ast_index && p->sta) {
++				peer = p;
++				break;
++			}
++	}
++	if (peer && peer->sta)
++		ath11k_dp_rx_update_peer_stats(ath11k_sta_to_arsta(peer->sta),
++					       ppdu_info);
++	spin_unlock_bh(&ab->base_lock);
++	rcu_read_unlock();
++}
++
+ static int ath11k_dp_rx_reap_mon_status_ring(struct ath11k_base *ab, int mac_id,
+ 					     int *budget, struct sk_buff_head *skb_list)
+ {
+@@ -3176,6 +3248,7 @@
+ 	dma_addr_t paddr;
+ 	u8 rbm;
+ 	int num_buffs_reaped = 0;
++	bool recycle;
+ 
+ 	ar = ab->pdevs[ath11k_hw_mac_id_to_pdev_id(&ab->hw_params, mac_id)].ar;
+ 	/* A queued NAPI poll can outlive the DP teardown that a WCSS remoteproc
+@@ -3189,6 +3262,17 @@
+ 
+ 	srng = &ab->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
+ 
++	/* ★ IN-PLACE RECYCLE (2026-09-27). Outside monitor mode and pktlog the only
++	 * consumer of a status buffer is the station stats parse, so parse it here and
++	 * give the same buffer back: no unmap, no idr remove/alloc, no skb alloc, no
++	 * guard memset, no map, no free. That per-buffer work, not the parse, was the
++	 * status ring's host cost under the NSS offload. A full-monitor-mode chip
++	 * (QCN9074) qualifies too while no monitor is started: its buf_state
++	 * bookkeeping below is read only by the full monitor path. */
++	recycle = !test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
++		  !ath11k_debugfs_is_pktlog_lite_mode_enabled(ar) &&
++		  !ath11k_debugfs_is_pktlog_rx_stats_enabled(ar);
++
+ 	spin_lock_bh(&srng->lock);
+ 
+ 	/* Torn down (or not yet set up) for a firmware restart: the struct is
+@@ -3258,9 +3342,8 @@
+ 				goto move_next;
+ 			}
+ 
+-			dma_sync_single_for_cpu(ab->dev, rxcb->paddr,
+-						skb->len + skb_tailroom(skb),
+-						DMA_FROM_DEVICE);
++			/* the window + the guard's last byte */
++			ath11k_dp_rx_mon_status_sync(ab, skb, rxcb->paddr, false);
+ 
+ 			/* ★ Did the MAC write past the area it was given? The guard band
+ 			 * is poison the hardware never has a reason to touch. Damaged
+@@ -3291,6 +3374,11 @@
+ 				int first = ATH11K_MON_STATUS_GUARD - 1;
+ 				int i;
+ 
++				/* the scan reads the whole band: sync all of it (9999999) */
++				dma_sync_single_for_cpu(ab->dev, rxcb->paddr,
++							skb->len + skb_tailroom(skb),
++							DMA_FROM_DEVICE);
++
+ 				/* how far into the band the write began: a TLV stream a
+ 				 * few bytes long leaves most of the poison intact, a
+ 				 * whole second status write clears all of it. Only on
+@@ -3403,6 +3491,23 @@
+ 				goto move_next;
+ 			}
+ 
++			if (recycle) {
++				ath11k_dp_rx_mon_status_parse_inplace(ar, skb);
++				/* not DONE until the MAC writes it again: a stale DONE
++				 * tag would pass the check above for a buffer whose DMA
++				 * has not landed yet. The clean in sync_for_device
++				 * pushes this store out before the MAC owns the line. */
++				tlv->tl = 0;
++				ath11k_dp_rx_mon_status_sync(ab, skb, rxcb->paddr, true);
++				ath11k_hal_rx_buf_addr_info_set(rx_mon_status_desc,
++								rxcb->paddr, cookie,
++								ab->hw_params.hal_params->rx_buf_rbm);
++				ath11k_hal_srng_src_get_next_entry(ab, srng);
++				atomic_inc(&ab->soc_stats.mon_status_recycled);
++				num_buffs_reaped++;
++				continue;
++			}
++
+ 			spin_lock_bh(&rx_ring->idr_lock);
+ 			idr_remove(&rx_ring->bufs_idr, buf_id);
+ 			spin_unlock_bh(&rx_ring->idr_lock);

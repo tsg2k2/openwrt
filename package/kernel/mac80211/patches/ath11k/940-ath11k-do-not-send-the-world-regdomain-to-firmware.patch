@@ -1,0 +1,41 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] wifi: ath11k: do not send the world regdomain to firmware
+
+The IPQ8074 and QCN9074 firmware reject "00" (status 1 in the
+WMI_REG_CHAN_LIST_CC event). When they do, they keep their previous
+rules, so the wiphy regd still names the previous country, and
+ath11k_regdom_changes() then drops the request that sets that country
+back. From then on the IPQ8074 firmware refuses every vdev start on a
+DFS channel with status 4 ("invalid regdomain") until a different
+country is set. Any 5 GHz AP on a DFS channel, or at 160 MHz on
+channel 36, stays down.
+
+wifi-scripts now runs "iw reg set" with the radio's country_code, and
+the generated default for a 6 GHz radio is '00', so every boot hits
+this.
+
+Ignore user requests for the world regdomain. The firmware keeps
+applying its own rules either way.
+
+--- a/drivers/net/wireless/ath/ath11k/reg.c
++++ b/drivers/net/wireless/ath/ath11k/reg.c
+@@ -90,6 +90,19 @@
+ 		return;
+ 	}
+ 
++	/* The firmware has no world regdomain and rejects "00". The rejection
++	 * keeps the old rules, so the wiphy still reports the old country and
++	 * the check above then drops the next request for that same country.
++	 * Nothing re-applies it, and the firmware refuses every vdev start on
++	 * a DFS channel from then on (status 4, invalid regdomain), until some
++	 * other country is set.
++	 */
++	if (request->alpha2[0] == '0' && request->alpha2[1] == '0') {
++		ath11k_dbg(ar->ab, ATH11K_DBG_REG,
++			   "not sending the world regdomain to firmware\n");
++		return;
++	}
++
+ 	/* Set the country code to the firmware and will receive
+ 	 * the WMI_REG_CHAN_LIST_CC EVENT for updating the
+ 	 * reg info

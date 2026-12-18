@@ -1,0 +1,32 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: decide the REO error drop per descriptor
+
+In ath11k_dp_process_rx_err() `drop` is declared outside the descriptor loop and
+is only ever set, never cleared. After the first multi-MSDU or non-fragment error
+descriptor in a NAPI batch, every later descriptor of the batch was dropped as
+well, fragments that should have gone to reassembly included. Compute it for each
+descriptor, as the comment above it says.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -3880,8 +3880,16 @@
+ 		/* Process only rx fragments with one msdu per link desc below, and drop
+ 		 * msdu's indicated due to error reasons.
+ 		 */
+-		if (!is_frag || num_msdus > 1) {
+-			drop = 1;
++		/* ★ PER-DESCRIPTOR, NOT STICKY. `drop` is declared outside this loop and was
++		 * only ever SET, never cleared, so after the first multi-MSDU error descriptor
++		 * in a NAPI batch every later descriptor saw a stale drop==1. Upstream that is
++		 * merely a lost reassembly; under the fast path it also means neither branch
++		 * returns the per-MPDU WBM link descriptor (see the `if (!drop)` in
++		 * ath11k_dp_process_rx_err_buf), so a fragmented stream leaks one link desc per
++		 * MPDU, drains the WBM idle list and stalls RX. Recompute it per descriptor,
++		 * which is what the name and the comment above always claimed it was. */
++		drop = (!is_frag || num_msdus > 1);
++		if (drop) {
+ 			/* Return the link desc back to wbm idle list */
+ 			ath11k_dp_rx_link_desc_return(ab, desc,
+ 						      HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
