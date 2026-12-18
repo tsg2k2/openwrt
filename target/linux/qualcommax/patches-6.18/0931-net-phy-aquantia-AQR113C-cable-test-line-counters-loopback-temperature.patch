@@ -1,0 +1,284 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: aquantia: AQR113C cable test, line counters, loopback, temperature limits
+
+- Cable test: the firmware's diagnostic (1E.C470 bit 4, self-clearing),
+  with the worst impairment per pair in 1E.C800 and the distance to it
+  in metres in 1E.C801/C803/C805/C807.
+- PHY statistics: CRC-8 errors, RS-corrected, LDPC uncorrected and
+  one-iteration LDPC frames (clear on read, accumulated), fast retrains
+  by either end, and each pair's present and lowest SNR margin as the
+  raw offset-binary value (0x8000 = 0 dB, 0.1 dB steps).
+- Loopback: PCS loopback through genphy_c45_loopback.
+- Temperature: the firmware warns at 60 C and fails at 70 C, below what
+  the PHY runs at idle here (80 C), so its hwmon alarms were always set.
+  The die is rated to 108 C junction; warn at 95 C and fail at 105 C.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/aquantia/aquantia.h
++++ b/drivers/net/phy/aquantia/aquantia.h
+@@ -245,8 +245,12 @@
+ 	enum aqr_rate_adaptation rate_adapt;
+ };
+ 
++/* line-side counters the AQR113C keeps, cleared when read */
++#define AQR_LINE_STAT_SZ	6
++
+ struct aqr107_priv {
+ 	u64 sgmii_stats[AQR107_SGMII_STAT_SZ];
++	u64 line_stats[AQR_LINE_STAT_SZ];
+ 	u64 fingerprint;
+ 	unsigned long leds_active_low;
+ 	unsigned long leds_active_high;
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -12,6 +12,7 @@
+ #include <linux/delay.h>
+ #include <linux/bitfield.h>
+ #include <linux/of.h>
++#include <linux/ethtool_netlink.h>
+ #include <linux/phy.h>
+ 
+ #include "aquantia.h"
+@@ -1405,6 +1406,213 @@
+ 	return aqr_gen1_wait_processor_intensive_op(phydev);
+ }
+ 
++
++/* AQR113C line diagnostics: cable test, line counters, SNR margin,
++ * loopback and temperature limits.
++ */
++#define VEND1_GLOBAL_DIAG_CTRL			0xc470
++#define VEND1_GLOBAL_DIAG_CTRL_CABLE		BIT(4)
++#define VEND1_GLOBAL_CABLE_DIAG_STAT1		0xc800
++#define VEND1_GLOBAL_CABLE_DIAG_PAIR(stat, p)	(((stat) >> (12 - 4 * (p))) & 0x7)
++/* distance in metres to the worst reflection on pair p */
++#define VEND1_GLOBAL_CABLE_DIAG_REFL(p)		(0xc801 + 2 * (p))
++#define VEND1_GLOBAL_CABLE_DIAG_REFL1		GENMASK(15, 8)
++
++#define MDIO_PMA_10GBT_SNR_MARGIN(p)		(0x85 + (p))
++#define MDIO_PMA_10GBT_SNR_MIN_MARGIN(p)	(0x89 + (p))
++#define MDIO_PMA_10GBT_FAST_RETRAIN		0x93
++#define MDIO_PMA_10GBT_FAST_RETRAIN_LP		GENMASK(15, 11)
++#define MDIO_PMA_10GBT_FAST_RETRAIN_LD		GENMASK(10, 6)
++
++/* temperature limits: the die is rated to 108 C junction; the firmware's
++ * 60/70 C are below what this PHY runs at idle in an enclosed router.
++ */
++#define AQR_TEMP_WARN_C				95
++#define AQR_TEMP_FAIL_C				105
++
++struct aqr_line_stat {
++	const char *name;
++	u16 reg;	/* MDIO_MMD_PCS, LSW then MSW */
++	u8 msw_bits;
++};
++
++static const struct aqr_line_stat aqr_line_stats[AQR_LINE_STAT_SZ] = {
++	{ "line_crc8_errors",		0xe810, 6 },
++	{ "line_rs_corrected",		0xe816, 16 },
++	{ "line_ldpc_uncorrected",	0xe820, 16 },
++	{ "line_ldpc_corrected_1iter",	0xe840, 16 },
++	/* from 1.93, see aqr113c_get_stats */
++	{ "fast_retrain_local",		0, 0 },
++	{ "fast_retrain_partner",	0, 0 },
++};
++
++static const char * const aqr_snr_stats[] = {
++	"snr_margin_a_raw", "snr_margin_b_raw",
++	"snr_margin_c_raw", "snr_margin_d_raw",
++	"snr_min_margin_a_raw", "snr_min_margin_b_raw",
++	"snr_min_margin_c_raw", "snr_min_margin_d_raw",
++};
++
++static int aqr113c_get_sset_count(struct phy_device *phydev)
++{
++	return AQR107_SGMII_STAT_SZ + AQR_LINE_STAT_SZ + ARRAY_SIZE(aqr_snr_stats);
++}
++
++static void aqr113c_get_strings(struct phy_device *phydev, u8 *data)
++{
++	int i, n = AQR107_SGMII_STAT_SZ;
++
++	aqr107_get_strings(phydev, data);
++
++	for (i = 0; i < AQR_LINE_STAT_SZ; i++)
++		strscpy(data + (n + i) * ETH_GSTRING_LEN, aqr_line_stats[i].name,
++			ETH_GSTRING_LEN);
++	n += AQR_LINE_STAT_SZ;
++
++	for (i = 0; i < ARRAY_SIZE(aqr_snr_stats); i++)
++		strscpy(data + (n + i) * ETH_GSTRING_LEN, aqr_snr_stats[i],
++			ETH_GSTRING_LEN);
++}
++
++/* The counters saturate and clear when their LSW is read; the MSW is a
++ * shadow loaded at that read, so read the pair back to back and add.
++ * SNR margins are offset binary in 0.1 dB, 0x8000 = 0 dB, given raw.
++ */
++static void aqr113c_get_stats(struct phy_device *phydev,
++			      struct ethtool_stats *stats, u64 *data)
++{
++	struct aqr107_priv *priv = phydev->priv;
++	int i, lsw, msw, n = AQR107_SGMII_STAT_SZ;
++
++	aqr107_get_stats(phydev, stats, data);
++
++	for (i = 0; i < 4; i++) {
++		const struct aqr_line_stat *st = &aqr_line_stats[i];
++
++		lsw = phy_read_mmd(phydev, MDIO_MMD_PCS, st->reg);
++		msw = phy_read_mmd(phydev, MDIO_MMD_PCS, st->reg + 1);
++		if (lsw >= 0 && msw >= 0)
++			priv->line_stats[i] += lsw |
++				(u64)(msw & GENMASK(st->msw_bits - 1, 0)) << 16;
++	}
++
++	lsw = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PMA_10GBT_FAST_RETRAIN);
++	if (lsw >= 0) {
++		priv->line_stats[4] += FIELD_GET(MDIO_PMA_10GBT_FAST_RETRAIN_LD, lsw);
++		priv->line_stats[5] += FIELD_GET(MDIO_PMA_10GBT_FAST_RETRAIN_LP, lsw);
++	}
++
++	for (i = 0; i < AQR_LINE_STAT_SZ; i++)
++		data[n + i] = priv->line_stats[i];
++	n += AQR_LINE_STAT_SZ;
++
++	for (i = 0; i < 4; i++) {
++		lsw = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PMA_10GBT_SNR_MARGIN(i));
++		data[n + i] = lsw < 0 ? 0 : lsw;
++		lsw = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PMA_10GBT_SNR_MIN_MARGIN(i));
++		data[n + 4 + i] = lsw < 0 ? 0 : lsw;
++	}
++}
++
++static int aqr113c_cable_test_start(struct phy_device *phydev)
++{
++	/* runs whatever the link state, dropping the link meanwhile */
++	return phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, VEND1_GLOBAL_DIAG_CTRL,
++				VEND1_GLOBAL_DIAG_CTRL_CABLE);
++}
++
++static int aqr113c_cable_result(int status)
++{
++	switch (status) {
++	case 0:
++		return ETHTOOL_A_CABLE_RESULT_CODE_OK;
++	case 1 ... 3:	/* connected to another pair */
++		return ETHTOOL_A_CABLE_RESULT_CODE_CROSS_SHORT;
++	case 4:
++		return ETHTOOL_A_CABLE_RESULT_CODE_SAME_SHORT;
++	case 5:		/* below 85 ohm */
++	case 6:		/* above 115 ohm */
++		return ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH;
++	default:	/* 7: open, above 300 ohm */
++		return ETHTOOL_A_CABLE_RESULT_CODE_OPEN;
++	}
++}
++
++static int aqr113c_cable_test_get_status(struct phy_device *phydev,
++					 bool *finished)
++{
++	int ret, stat, code;
++	unsigned int pair;
++
++	*finished = false;
++
++	ret = phy_read_mmd(phydev, MDIO_MMD_VEND1, VEND1_GLOBAL_DIAG_CTRL);
++	if (ret < 0)
++		return ret;
++	if (ret & VEND1_GLOBAL_DIAG_CTRL_CABLE)
++		return 0;
++
++	*finished = true;
++
++	stat = phy_read_mmd(phydev, MDIO_MMD_VEND1, VEND1_GLOBAL_CABLE_DIAG_STAT1);
++	if (stat < 0)
++		return stat;
++
++	for (pair = ETHTOOL_A_CABLE_PAIR_A; pair <= ETHTOOL_A_CABLE_PAIR_D; pair++) {
++		code = aqr113c_cable_result(VEND1_GLOBAL_CABLE_DIAG_PAIR(stat, pair));
++		ret = ethnl_cable_test_result(phydev, pair, code);
++		if (ret < 0)
++			return ret;
++
++		if (code == ETHTOOL_A_CABLE_RESULT_CODE_OK)
++			continue;
++
++		ret = phy_read_mmd(phydev, MDIO_MMD_VEND1,
++				   VEND1_GLOBAL_CABLE_DIAG_REFL(pair));
++		if (ret < 0)
++			return ret;
++
++		ret = FIELD_GET(VEND1_GLOBAL_CABLE_DIAG_REFL1, ret);
++		if (ret) {
++			ret = ethnl_cable_test_fault_length(phydev, pair, ret * 100);
++			if (ret < 0)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int aqr113c_set_temp_limits(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, VEND1_THERMAL_PROV_HIGH_TEMP_WARN,
++			    AQR_TEMP_WARN_C * 256);
++	if (ret < 0)
++		return ret;
++
++	return phy_write_mmd(phydev, MDIO_MMD_VEND1, VEND1_THERMAL_PROV_HIGH_TEMP_FAIL,
++			     AQR_TEMP_FAIL_C * 256);
++}
++
++static int aqr113c_config_init(struct phy_device *phydev)
++{
++	int ret;
++
++	/* MDI-X is settable (aqr_set_mdix); say so, keeping a forced setting
++	 * when config_init runs again after a reset
++	 */
++	if (phydev->mdix_ctrl == ETH_TP_MDI_INVALID)
++		phydev->mdix_ctrl = ETH_TP_MDI_AUTO;
++
++	ret = aqr_gen4_config_init(phydev);
++	if (ret < 0)
++		return ret;
++
++	return aqr113c_set_temp_limits(phydev);
++}
++
+ static unsigned int aqr_gen2_inband_caps(struct phy_device *phydev,
+ 					 phy_interface_t interface)
+ {
+@@ -1780,9 +1988,10 @@
+ {
+ 	PHY_ID_MATCH_MODEL(PHY_ID_AQR113C),
+ 	.name           = "Aquantia AQR113C",
++	.flags          = PHY_POLL_CABLE_TEST,
+ 	.probe          = aqr107_probe,
+ 	.get_rate_matching = aqr_gen2_get_rate_matching,
+-	.config_init    = aqr_gen4_config_init,
++	.config_init    = aqr113c_config_init,
+ 	.config_aneg    = aqr_config_aneg,
+ 	.config_intr    = aqr_config_intr,
+ 	.handle_interrupt       = aqr_handle_interrupt,
+@@ -1791,9 +2000,12 @@
+ 	.set_tunable    = aqr107_set_tunable,
+ 	.suspend        = aqr_gen1_suspend,
+ 	.resume         = aqr_gen1_resume,
+-	.get_sset_count = aqr107_get_sset_count,
+-	.get_strings    = aqr107_get_strings,
+-	.get_stats      = aqr107_get_stats,
++	.get_sset_count = aqr113c_get_sset_count,
++	.get_strings    = aqr113c_get_strings,
++	.get_stats      = aqr113c_get_stats,
++	.cable_test_start = aqr113c_cable_test_start,
++	.cable_test_get_status = aqr113c_cable_test_get_status,
++	.set_loopback   = genphy_c45_loopback,
+ 	.link_change_notify = aqr107_link_change_notify,
+ 	.led_brightness_set = aqr_phy_led_brightness_set,
+ 	.led_hw_is_supported = aqr_phy_led_hw_is_supported,
