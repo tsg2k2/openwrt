@@ -1,0 +1,104 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: green Ethernet on the RTL8226B-CG/RTL8221B-CG
+
+The RTL8226B-CG/RTL8221B-CG entry has no tunables, so its two power
+savers cannot be reached from userspace: ALDPS, which powers the PHY down
+while the cable carries no energy, and link-up green (extended parameter
+0x8011 bit 15), which trims transmit power to the cable length.  Offer
+them as the EDPD tunable, switching the pair together, so
+"ethtool --set-phy-tunable <dev> energy-detect-power-down on|off" and
+netifd's "option green" work on these ports.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3826,6 +3826,79 @@
+ 	return 0;
+ }
+ 
++/* Realtek "green Ethernet" on the RTL8226B-CG/RTL8221B-CG: ALDPS powers the
++ * PHY down while the cable has no energy, and link-up green (extended
++ * parameter 0x8011 bit 15) trims transmit power to the cable length.  Both
++ * are offered as the EDPD tunable, which turns the pair on or off together.
++ * Registers 0xa436/0xa438 are the extended-parameter window (C22 27/28).
++ */
++#define RTL8221B_CG_PARAM_ADDR		0xa436
++#define RTL8221B_CG_PARAM_DATA		0xa438
++#define RTL8221B_CG_PARAM_GREEN		0x8011
++#define RTL8221B_CG_GREEN_EN		BIT(15)
++
++static int rtl8221b_cg_get_tunable(struct phy_device *phydev,
++				   struct ethtool_tunable *tuna, void *data)
++{
++	int val;
++
++	if (tuna->id != ETHTOOL_PHY_EDPD)
++		return -EOPNOTSUPP;
++
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_PHYCR1);
++	if (val < 0)
++		return val;
++
++	*(u16 *)data = (val & RTL8221B_PHYCR1_ALDPS_EN) ?
++		       ETHTOOL_PHY_EDPD_DFLT_TX_MSECS : ETHTOOL_PHY_EDPD_DISABLE;
++
++	return 0;
++}
++
++static int rtl8221b_cg_set_tunable(struct phy_device *phydev,
++				   struct ethtool_tunable *tuna,
++				   const void *data)
++{
++	u16 aldps = RTL8221B_PHYCR1_ALDPS_EN | RTL8221B_PHYCR1_ALDPS_XTAL_OFF_EN;
++	bool on;
++	int ret, val;
++
++	if (tuna->id != ETHTOOL_PHY_EDPD)
++		return -EOPNOTSUPP;
++
++	switch (*(const u16 *)data) {
++	case ETHTOOL_PHY_EDPD_DFLT_TX_MSECS:
++		on = true;
++		break;
++	case ETHTOOL_PHY_EDPD_DISABLE:
++		on = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_PHYCR1, aldps,
++			     on ? aldps : 0);
++	if (ret < 0)
++		return ret;
++
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_CG_PARAM_ADDR,
++			    RTL8221B_CG_PARAM_GREEN);
++	if (ret < 0)
++		return ret;
++
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_CG_PARAM_DATA);
++	if (val < 0)
++		return val;
++
++	if (on)
++		val |= RTL8221B_CG_GREEN_EN;
++	else
++		val &= ~RTL8221B_CG_GREEN_EN;
++
++	return phy_write_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_CG_PARAM_DATA, val);
++}
++
+ static struct phy_driver realtek_drvs[] = {
+ 	{
+ 		PHY_ID_MATCH_EXACT(0x00008201),
+@@ -4002,6 +4075,8 @@
+ 		.write_page	= rtl821x_write_page,
+ 		.read_mmd	= rtl822xb_read_mmd,
+ 		.write_mmd	= rtl822xb_write_mmd,
++		.get_tunable	= rtl8221b_cg_get_tunable,
++		.set_tunable	= rtl8221b_cg_set_tunable,
+ 	}, {
+ 		.match_phy_device = rtl8221b_vb_cg_match_phy_device,
+ 		.name		= "RTL8221B-VB-CG 2.5Gbps PHY",

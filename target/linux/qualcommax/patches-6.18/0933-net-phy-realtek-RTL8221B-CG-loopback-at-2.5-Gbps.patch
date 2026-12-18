@@ -1,0 +1,75 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: RTL8221B-CG loopback at 2.5 Gb/s
+
+genphy_loopback forces the PHY to 1000 Mb/s. On a 2.5 Gb/s link the
+PHY then moves its host interface from 2500BASE-X to SGMII while the
+MAC stays at 2500BASE-X, and no looped frame reaches the MAC, so every
+frame test of "ethtool -t" times out. Loop in the 2.5GBASE-T PCS
+instead, which keeps the host interface, and keep the generic loopback
+for the lower speeds, where the host side is SGMII anyway.
+
+The PCS loop takes a second or two to come up, so wait for the PHY to
+report the link before the frame tests start.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -4109,6 +4109,49 @@
+ 	return rtl822xb_config_init(phydev);
+ }
+ 
++/* The generic loopback forces the PHY to 1000 Mb/s. At 2.5 Gb/s that drops
++ * the host interface from 2500BASE-X to SGMII under a MAC that stays at
++ * 2500BASE-X, so nothing comes back. The 2.5GBASE-T PCS loopback keeps the
++ * host interface as it is. Below 2.5 Gb/s the host side is SGMII anyway.
++ */
++#define RTL8221B_CG_PHYSR_LINK		BIT(2)
++
++static int rtl8221b_cg_set_loopback(struct phy_device *phydev, bool enable,
++				    int speed)
++{
++	int ret, val;
++
++	if (!enable) {
++		ret = phy_clear_bits_mmd(phydev, MDIO_MMD_PCS, MDIO_CTRL1,
++					 MDIO_PCS_CTRL1_LOOPBACK);
++		if (ret < 0)
++			return ret;
++
++		return genphy_loopback(phydev, false, 0);
++	}
++
++	if (speed == SPEED_2500 || (!speed && phydev->speed == SPEED_2500)) {
++		ret = phy_set_bits_mmd(phydev, MDIO_MMD_PCS, MDIO_CTRL1,
++				       MDIO_PCS_CTRL1_LOOPBACK);
++		if (ret < 0)
++			return ret;
++
++		phydev->speed = SPEED_2500;
++
++		/* The loop takes a second or two to come up, and is up when
++		 * the PHY reports a link again. Frames sent before that are
++		 * lost, so wait, but leave a loop that stays down to the
++		 * frame tests to report.
++		 */
++		read_poll_timeout(phy_read, val,
++				  val < 0 || (val & RTL8221B_CG_PHYSR_LINK),
++				  20000, 5000000, false, phydev, RTL_PHYSR);
++		return 0;
++	}
++
++	return genphy_loopback(phydev, true, speed);
++}
++
+ static int rtl8221b_cg_get_tunable(struct phy_device *phydev,
+ 				   struct ethtool_tunable *tuna, void *data)
+ {
+@@ -4356,6 +4399,7 @@
+ 		.write_mmd	= rtl822xb_write_mmd,
+ 		.get_tunable	= rtl8221b_cg_get_tunable,
+ 		.set_tunable	= rtl8221b_cg_set_tunable,
++		.set_loopback	= rtl8221b_cg_set_loopback,
+ 		.cable_test_start = rtl8221b_cg_cable_test_start,
+ 		.cable_test_get_status = rtl8221b_cg_cable_test_get_status,
+ 		.led_brightness_set = rtl822xb_led_brightness_set,

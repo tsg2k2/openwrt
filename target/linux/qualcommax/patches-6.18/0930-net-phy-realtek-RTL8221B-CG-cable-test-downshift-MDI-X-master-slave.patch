@@ -1,0 +1,348 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: net: phy: realtek: cable test, downshift, MDI-X and 2.5G master/slave on the RTL8221B-CG
+
+The RTL8226B-CG/RTL8221B-CG entry lacks what the rest of the family has:
+
+- Cable test: the RTL8224's sequence (forced 1000/full, then the 0xa422
+  trigger), with the per-pair status at extended parameter 0x8027 + 4n
+  and the fault distance, in 1/80 m, at 0x8029 + 4n.
+- Downshift tunable: 0xa442 bit 3, on by default.  Turning it on also
+  allows GigaLite, 1000BASE-T over two pairs; both link slower rather
+  than not at all on a damaged cable.
+- MDI/MDI-X: forced through PHYCR1 bits 9:8, resolved state from PHYSR.
+- Master/slave at 2.5G: the 10GBASE-T control/status bits, which the
+  1000BASE-T ones genphy uses do not cover.
+
+Every register is in MDIO_MMD_VEND2 or a C22 page; VEND1, which a C22
+read can wedge, is not touched.
+
+Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3837,11 +3837,286 @@
+ #define RTL8221B_CG_PARAM_GREEN		0x8011
+ #define RTL8221B_CG_GREEN_EN		BIT(15)
+ 
++
++/* RTL8221B-CG: what the RTL8226 family offers beyond the generic code.
++ * Every register here is in MDIO_MMD_VEND2 or a C22 page; VEND1 is never
++ * touched (over C22 a VEND1 read can wedge the PHY, see 0921).
++ */
++#define RTL8221B_CG_PAGE_A42		0xa42
++#define RTL8221B_CG_PAGE_A44		0xa44
++/* 0xa422: cable test control */
++#define RTL8221B_CG_RTCT		17
++#define RTL8221B_CG_RTCT_ENABLE		BIT(0)
++#define RTL8221B_CG_RTCT_PAIRS		GENMASK(7, 4)
++#define RTL8221B_CG_RTCT_DONE		BIT(15)
++/* extended parameters through 0xa436/0xa438 (C22 27/28) */
++#define RTL8221B_CG_PARAM_REG_ADDR	27
++#define RTL8221B_CG_PARAM_REG_DATA	28
++#define RTL8221B_CG_RTCT_STATUS(p)	(0x8027 + (p) * 4)
++#define RTL8221B_CG_RTCT_LEN(p)		(0x8029 + (p) * 4)
++#define RTL8221B_CG_RTCT_OK		0x60
++#define RTL8221B_CG_RTCT_OPEN		0x48
++#define RTL8221B_CG_RTCT_SHORT		0x50
++#define RTL8221B_CG_RTCT_MISMATCH_OPEN	0x42
++#define RTL8221B_CG_RTCT_MISMATCH_SHORT	0x44
++/* 0xa442: speed downshift and GigaLite (1000BASE-T over two pairs) */
++#define RTL8221B_CG_A442		17
++#define RTL8221B_CG_A442_GIGALITE	(BIT(2) | BIT(9))
++#define RTL8221B_CG_A442_DOWNSHIFT	BIT(3)
++#define RTL8221B_CG_A442_DOWNSHIFT_ALT	BIT(5)
++/* 0xa428 */
++#define RTL8221B_CG_A428		20
++#define RTL8221B_CG_A428_GIGALITE	BIT(9)
++/* 0xa430 (PHYCR1): forced crossover */
++#define RTL8221B_CG_PHYCR1_MDI_FORCE	BIT(9)
++#define RTL8221B_CG_PHYCR1_MDI		BIT(8)
++/* PHYSR (0xa434): resolved crossover */
++#define RTL8221B_CG_PHYSR_MDI		BIT(1)
++/* 2.5GBASE-T master/slave, the 10GBT control/status layout */
++#define RTL8221B_CG_10GBT_MS_MANUAL	BIT(15)
++#define RTL8221B_CG_10GBT_MS_MASTER	BIT(14)
++#define RTL8221B_CG_10GBT_PORT_TYPE	BIT(13)
++#define RTL8221B_CG_10GBT_STAT_MS_FAULT	BIT(15)
++#define RTL8221B_CG_10GBT_STAT_MASTER	BIT(14)
++/* the reported downshift count: the PHY retries a fixed number of times */
++#define RTL8221B_CG_DOWNSHIFT_CNT	1
++
++static int rtl8221b_cg_param_read(struct phy_device *phydev, u16 addr)
++{
++	int ret;
++
++	ret = phy_write_paged(phydev, RTL8221B_CG_PAGE_A42,
++			      RTL8221B_CG_PARAM_REG_ADDR, addr);
++	if (ret < 0)
++		return ret;
++
++	return phy_read_paged(phydev, RTL8221B_CG_PAGE_A42,
++			      RTL8221B_CG_PARAM_REG_DATA);
++}
++
++static int rtl8221b_cg_cable_test_start(struct phy_device *phydev)
++{
++	int ret;
++
++	/* drop the link the way the RTL8224 does: forced 1000/full */
++	ret = phy_modify(phydev, MII_BMCR,
++			 BMCR_ANENABLE | BMCR_SPEED100 | BMCR_SPEED10,
++			 BMCR_SPEED1000 | BMCR_FULLDPLX);
++	if (ret < 0)
++		return ret;
++
++	msleep(500);
++
++	return phy_modify_paged(phydev, RTL8221B_CG_PAGE_A42, RTL8221B_CG_RTCT,
++				RTL8221B_CG_RTCT_DONE | RTL8221B_CG_RTCT_PAIRS |
++				RTL8221B_CG_RTCT_ENABLE,
++				RTL8221B_CG_RTCT_PAIRS | RTL8221B_CG_RTCT_ENABLE);
++}
++
++static int rtl8221b_cg_cable_result(int status)
++{
++	switch (status) {
++	case RTL8221B_CG_RTCT_OK:
++		return ETHTOOL_A_CABLE_RESULT_CODE_OK;
++	case RTL8221B_CG_RTCT_OPEN:
++		return ETHTOOL_A_CABLE_RESULT_CODE_OPEN;
++	case RTL8221B_CG_RTCT_SHORT:
++		return ETHTOOL_A_CABLE_RESULT_CODE_SAME_SHORT;
++	case RTL8221B_CG_RTCT_MISMATCH_OPEN:
++	case RTL8221B_CG_RTCT_MISMATCH_SHORT:
++		return ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH;
++	default:
++		return ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC;
++	}
++}
++
++static int rtl8221b_cg_cable_test_get_status(struct phy_device *phydev,
++					     bool *finished)
++{
++	unsigned int pair;
++	int ret, code;
++
++	*finished = false;
++
++	ret = phy_read_paged(phydev, RTL8221B_CG_PAGE_A42, RTL8221B_CG_RTCT);
++	if (ret < 0)
++		return ret;
++	if (!(ret & RTL8221B_CG_RTCT_DONE))
++		return 0;
++
++	*finished = true;
++
++	for (pair = ETHTOOL_A_CABLE_PAIR_A; pair <= ETHTOOL_A_CABLE_PAIR_D; pair++) {
++		ret = rtl8221b_cg_param_read(phydev, RTL8221B_CG_RTCT_STATUS(pair));
++		if (ret < 0)
++			return ret;
++
++		code = rtl8221b_cg_cable_result(ret);
++		ret = ethnl_cable_test_result(phydev, pair, code);
++		if (ret < 0)
++			return ret;
++
++		if (code == ETHTOOL_A_CABLE_RESULT_CODE_OK ||
++		    code == ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC)
++			continue;
++
++		/* the distance is in 1/80 m */
++		ret = rtl8221b_cg_param_read(phydev, RTL8221B_CG_RTCT_LEN(pair));
++		if (ret < 0)
++			return ret;
++
++		ret = ethnl_cable_test_fault_length(phydev, pair, ret * 100 / 80);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int rtl8221b_cg_get_downshift(struct phy_device *phydev, u8 *data)
++{
++	int val;
++
++	val = phy_read_paged(phydev, RTL8221B_CG_PAGE_A44, RTL8221B_CG_A442);
++	if (val < 0)
++		return val;
++
++	*data = (val & RTL8221B_CG_A442_DOWNSHIFT) ? RTL8221B_CG_DOWNSHIFT_CNT :
++						      DOWNSHIFT_DEV_DISABLE;
++
++	return 0;
++}
++
++/* Downshift also lets a cable with two good pairs link at 1000 (GigaLite):
++ * both are what "link slower rather than not at all" means here.
++ */
++static int rtl8221b_cg_set_downshift(struct phy_device *phydev, u8 cnt)
++{
++	bool on = cnt != DOWNSHIFT_DEV_DISABLE;
++	int ret;
++
++	ret = phy_modify_paged(phydev, RTL8221B_CG_PAGE_A44, RTL8221B_CG_A442,
++			       RTL8221B_CG_A442_DOWNSHIFT |
++			       RTL8221B_CG_A442_DOWNSHIFT_ALT |
++			       RTL8221B_CG_A442_GIGALITE,
++			       on ? RTL8221B_CG_A442_DOWNSHIFT |
++				    RTL8221B_CG_A442_GIGALITE : 0);
++	if (ret < 0)
++		return ret;
++
++	ret = phy_modify_paged(phydev, RTL8221B_CG_PAGE_A42, RTL8221B_CG_A428,
++			       RTL8221B_CG_A428_GIGALITE,
++			       on ? RTL8221B_CG_A428_GIGALITE : 0);
++	if (ret < 0)
++		return ret;
++
++	return genphy_restart_aneg(phydev);
++}
++
++static int rtl8221b_cg_config_aneg(struct phy_device *phydev)
++{
++	u16 mdi = 0, ms = 0;
++	int ret, changed = 0;
++
++	switch (phydev->mdix_ctrl) {
++	case ETH_TP_MDI:
++		mdi = RTL8221B_CG_PHYCR1_MDI_FORCE | RTL8221B_CG_PHYCR1_MDI;
++		break;
++	case ETH_TP_MDI_X:
++		mdi = RTL8221B_CG_PHYCR1_MDI_FORCE;
++		break;
++	}
++
++	ret = phy_modify_changed(phydev, RTL822X_VND2_TO_C22_REG(RTL8221B_PHYCR1),
++				 RTL8221B_CG_PHYCR1_MDI_FORCE |
++				 RTL8221B_CG_PHYCR1_MDI, mdi);
++	if (ret < 0)
++		return ret;
++	changed |= ret;
++
++	switch (phydev->master_slave_set) {
++	case MASTER_SLAVE_CFG_MASTER_PREFERRED:
++		ms = RTL8221B_CG_10GBT_PORT_TYPE;
++		break;
++	case MASTER_SLAVE_CFG_MASTER_FORCE:
++		ms = RTL8221B_CG_10GBT_MS_MANUAL | RTL8221B_CG_10GBT_MS_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_SLAVE_FORCE:
++		ms = RTL8221B_CG_10GBT_MS_MANUAL;
++		break;
++	}
++
++	if (phydev->master_slave_set != MASTER_SLAVE_CFG_UNSUPPORTED &&
++	    phydev->master_slave_set != MASTER_SLAVE_CFG_UNKNOWN) {
++		ret = phy_modify_mmd_changed(phydev, MDIO_MMD_VEND2,
++					     RTL_MDIO_AN_10GBT_CTRL,
++					     RTL8221B_CG_10GBT_MS_MANUAL |
++					     RTL8221B_CG_10GBT_MS_MASTER |
++					     RTL8221B_CG_10GBT_PORT_TYPE, ms);
++		if (ret < 0)
++			return ret;
++		changed |= ret;
++	}
++
++	ret = rtl822x_config_aneg(phydev);
++	if (ret < 0 || !changed || phydev->autoneg != AUTONEG_ENABLE)
++		return ret;
++
++	return genphy_restart_aneg(phydev);
++}
++
++static int rtl8221b_cg_read_status(struct phy_device *phydev)
++{
++	int ret, val;
++
++	ret = rtl822xb_read_status(phydev);
++	if (ret < 0)
++		return ret;
++
++	phydev->mdix = ETH_TP_MDI_INVALID;
++	if (!phydev->link)
++		return 0;
++
++	val = phy_read(phydev, RTL_PHYSR);
++	if (val < 0)
++		return val;
++	phydev->mdix = (val & RTL8221B_CG_PHYSR_MDI) ? ETH_TP_MDI : ETH_TP_MDI_X;
++
++	if (phydev->speed != SPEED_2500)
++		return 0;
++
++	/* the 1000BASE-T status genphy read says nothing about a 2.5G link */
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL_MDIO_AN_10GBT_STAT);
++	if (val < 0)
++		return val;
++
++	if (val & RTL8221B_CG_10GBT_STAT_MS_FAULT)
++		phydev->master_slave_state = MASTER_SLAVE_STATE_ERR;
++	else if (val & RTL8221B_CG_10GBT_STAT_MASTER)
++		phydev->master_slave_state = MASTER_SLAVE_STATE_MASTER;
++	else
++		phydev->master_slave_state = MASTER_SLAVE_STATE_SLAVE;
++
++	return 0;
++}
++
++static int rtl8221b_cg_config_init(struct phy_device *phydev)
++{
++	/* config_init runs again after a reset: keep a forced setting */
++	if (phydev->mdix_ctrl == ETH_TP_MDI_INVALID)
++		phydev->mdix_ctrl = ETH_TP_MDI_AUTO;
++
++	return rtl822xb_config_init(phydev);
++}
++
+ static int rtl8221b_cg_get_tunable(struct phy_device *phydev,
+ 				   struct ethtool_tunable *tuna, void *data)
+ {
+ 	int val;
+ 
++	if (tuna->id == ETHTOOL_PHY_DOWNSHIFT)
++		return rtl8221b_cg_get_downshift(phydev, data);
++
+ 	if (tuna->id != ETHTOOL_PHY_EDPD)
+ 		return -EOPNOTSUPP;
+ 
+@@ -3863,6 +4138,9 @@
+ 	bool on;
+ 	int ret, val;
+ 
++	if (tuna->id == ETHTOOL_PHY_DOWNSHIFT)
++		return rtl8221b_cg_set_downshift(phydev, *(const u8 *)data);
++
+ 	if (tuna->id != ETHTOOL_PHY_EDPD)
+ 		return -EOPNOTSUPP;
+ 
+@@ -4060,15 +4338,16 @@
+ 	}, {
+ 		PHY_ID_MATCH_EXACT(0x001cc848),
+ 		.name		= "RTL8226B-CG_RTL8221B-CG 2.5Gbps PHY",
++		.flags		= PHY_POLL_CABLE_TEST,
+ 		.soft_reset	= genphy_soft_reset,
+ 		.probe		= rtl822x_probe,
+ 		.get_features	= rtl822x_get_features,
+-		.config_aneg	= rtl822x_config_aneg,
+-		.config_init	= rtl822xb_config_init,
++		.config_aneg	= rtl8221b_cg_config_aneg,
++		.config_init	= rtl8221b_cg_config_init,
+ 		.inband_caps	= rtl822x_inband_caps,
+ 		.config_inband	= rtl822x_config_inband,
+ 		.get_rate_matching = rtl822xb_get_rate_matching,
+-		.read_status	= rtl822xb_read_status,
++		.read_status	= rtl8221b_cg_read_status,
+ 		.suspend	= genphy_suspend,
+ 		.resume		= rtlgen_resume,
+ 		.read_page	= rtl821x_read_page,
+@@ -4077,6 +4356,8 @@
+ 		.write_mmd	= rtl822xb_write_mmd,
+ 		.get_tunable	= rtl8221b_cg_get_tunable,
+ 		.set_tunable	= rtl8221b_cg_set_tunable,
++		.cable_test_start = rtl8221b_cg_cable_test_start,
++		.cable_test_get_status = rtl8221b_cg_cable_test_get_status,
+ 	}, {
+ 		.match_phy_device = rtl8221b_vb_cg_match_phy_device,
+ 		.name		= "RTL8221B-VB-CG 2.5Gbps PHY",
