@@ -1,0 +1,169 @@
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/arm
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(WO) Writing 1 asks for the offload. The driver then arms by
+		itself: once every lane's radio has an access point up, it
+		stages the lanes, arms the firmware and, once the firmware is
+		live, grants it the radios. Progress is reported by the state
+		file and by uevents (see below). Arming happens at most once
+		per load of the driver.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/state
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) "<state> lanes_staged=<n>/<lanes>", where <state> is one
+		of:
+
+		=======	=======================================================
+		native	not asked to arm
+		waiting	asked; a lane's radio has no access point up yet
+		armed	the firmware is armed; the radios are still ath11k's
+		granted	the firmware owns the radios' rings
+		revoked	the radios went back to ath11k (the lane watchdog's
+			fallback, or a device teardown)
+		failed	the arm or the grant failed; the NSS core was stopped
+		stopped	the NSS core was stopped or recovered under the service
+		=======	=======================================================
+
+		revoked, failed and stopped last until the driver is loaded
+		again (the firmware keeps the ring addresses it was armed with).
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane_buffers
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RW) Each lane's downlink frame pool in buffers, comma-separated
+		in lane order. Defaults to lane_buffers_max. Writable before the
+		arm only (EBUSY after); each value 64 up to that lane's maximum.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane_buffers_max
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) Each lane's largest frame pool: for a radio on the SoC its
+		slice of the device tree's frame-pool region (memory-region of
+		the nss-wifi node; 8191 from 32 MB), or of the NSS region when
+		there is none (2047); 2047 for a PCIe radio, whose pool is DMA
+		memory of its own.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane_inflight
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RW) Each lane's downlink in-flight cap in frames,
+		comma-separated: how many frames the lane may have queued in its
+		radio; beyond it frames wait in the lane, where the firmware's
+		CoDel manages them. 0 = automatic, set at the arm from the
+		radio's band (half the pool, at most 1023, on a 5 GHz SoC radio;
+		seven eighths of the pool, at most 1791, on a PCIe radio; 256
+		at 2.4 GHz). Writable before the arm only (EBUSY after).
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane_ifaces
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) Each lane's access point interface (its radio's first),
+		comma-separated in lane order; empty before the arm.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/heartbeat
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) The firmware's heartbeat counter. It advances while the
+		firmware runs, whether or not it holds the radios.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/abi
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) "match" when the running firmware was built against this
+		driver's contract, else "mismatch fw_stamp=... host_stamp=...
+		fw=<major>.<minor> host=<major>.<minor>".
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/uevent
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		The device sends a KOBJ_CHANGE uevent with
+		NSS_WIFI_STATE=<state> on each transition: armed, granted,
+		failed, stopped, revoked (the state file's values). A failed or
+		stopped service has given the radios back to ath11k.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/busy_ns
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/wait_ns
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/idle_ns
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/clock_ns
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) The firmware lane's load, as accumulated nanoseconds of its
+		core clock since the lane was first seen: clock_ns is the time
+		elapsed, idle_ns the time the lane spent suspended with nothing
+		to do, wait_ns the time it spent in passes that moved nothing
+		while frames were pending (its radio was not taking them: the
+		in-flight cap, a full transmit ring), and busy_ns the rest, the
+		time it was forwarding. busy_ns + wait_ns + idle_ns = clock_ns.
+		Sampled every 250 ms; a restarted firmware continues the counts.
+		The load over an interval is the ratio of the deltas.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/ul_frames
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/dl_frames
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) Frames the lane reaped from its radio (ul_frames: the
+		uplink REO rings it owns) and forwarded to it (dl_frames: the
+		downlink frames it transmitted), since the lane was first seen.
+
+What:		/sys/bus/platform/drivers/nss-wifi/<dev>/lane<N>/phy
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RO) The wiphy name of the lane's radio (phy0, phy1, ...), so a
+		reader can label the lane by band.
+
+What:		/sys/module/nss_wifi/parameters/lanewd_fallback
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RW) The lane watchdog always detects a firmware lane that
+		stopped making progress and reports it (log, status). With this
+		set (Y) it also falls back: every radio goes back to ath11k
+		until the next arm, and an NSS core reported dead is recovered
+		by remoteproc. Default N. Applies at once.
+
+What:		/sys/module/qca_ppe/parameters/wifi_flows
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RW) Y (default): while an NSS Wi-Fi service is registered,
+		qca_ppe installs PPE flow entries for flows entering from Wi-Fi,
+		so the firmware forwards them without the host. N: Wi-Fi flows
+		stay on the host path.
+
+What:		/sys/module/qca_ppe/parameters/wifi_dl
+Date:		October 2026
+KernelVersion:	6.18
+Contact:	Yury Ilyanok <yury.ilyanok@gmail.com>
+Description:
+		(RW) The downlink steer: flows leaving through a Wi-Fi interface
+		are steered to the NSS lanes instead of the host. Armed by
+		itself while an NSS Wi-Fi service is registered and its lanes
+		reap; writing 0 turns it off for good (until the next boot),
+		which is what stopping the service does.

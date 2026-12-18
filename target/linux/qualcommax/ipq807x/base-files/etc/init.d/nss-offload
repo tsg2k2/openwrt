@@ -1,0 +1,210 @@
+#!/bin/sh /etc/rc.common
+# NSS WiFi offload (config: /etc/config/nss). This only applies the configuration and asks nss-wifi
+# to arm; the driver does the rest by itself: it waits for an AP (or, on a station-only radio, an associated station) on every radio its device-tree lanes
+# name, stages the lanes, arms the firmware and grants it the radios once it is live. Its state
+# changes are uevents (NSS_WIFI_STATE), handled by /etc/hotplug.d/platform/50-nss-wifi, which logs
+# them and renders the WLAN hardware flowtable. A failed arm stops the NSS core and WiFi stays
+# native. Logs: logread -e nss-offload; state: /sys/bus/platform/drivers/nss-wifi/*/state.
+#
+# The firewall's Routing/NAT offloading choice (LuCI) gates it: only "Hardware" arms the NSS offload.
+#
+# stop:    nss-wifi is unloaded in any state: the downlink steer goes off, the radios are handed
+#          back to ath11k (with every RX buffer the firmware held) and the NSS core stops. WiFi is
+#          native until the next start.
+# start:   after a revoke or a failed arm, nss-wifi is reloaded and arms again.
+# reload:  every option applies on Save & Apply: Enable stops or starts the offload, the lane
+#          watchdog's fallback switch and the core-clock governor switch apply live, any other
+#          change restarts the offload (a few seconds of stock WiFi on every radio).
+
+START=19
+USE_PROCD=1
+Q=/sys/module/qca_ppe/parameters
+STAMP=/var/run/nss-offload.cfg	# the start-time options the running offload was armed with
+log() { logger -t nss-offload "$*"; echo "nss-offload: $*"; }
+
+nss_dev() { ls -d /sys/bus/platform/drivers/nss-wifi/*/ 2>/dev/null | grep -v '/module/$' | head -1; }
+nss_state() { local d=$(nss_dev); [ -n "$d" ] && cut -d' ' -f1 "${d}state" 2>/dev/null; }
+valid_list() { case "$1" in "" ) return 0 ;; *[!0-9,]* | ,* | *, | *,,*) return 1 ;; esac; return 0; }
+
+# the NSS core the Wi-Fi service runs on: the remoteproc its device sits under (it exists before
+# nss-wifi is loaded: the core's driver creates it)
+nss_rproc() {
+	local w
+	for w in /sys/class/remoteproc/remoteproc*/*/of_node/compatible; do
+		grep -q qcom,ipq8074-nss-wifi "$w" 2>/dev/null && { echo "${w%/*/of_node/compatible}"; return 0; }
+	done
+	return 1
+}
+
+# nss.offload.profile: the name of a 'profile' section (/etc/config/nss) holding the downlink queue
+# knobs nss-wifi takes live per lane -- aql_us, codel_us, capmax; one value for every lane or a
+# comma list per device-tree lane, 0 or unset = the firmware's default. Profiles are user space's:
+# the driver only carries the numbers.
+# nss.offload.sparse_tid: the Wi-Fi TID a sparse flow's frames (a game, a call: under 80 packets a
+# second, found by the PPE) go out on, ahead of the bulk in the same client's queue -- 5 = video,
+# 6 = voice, 0 = off; one value or a comma list per lane. Live.
+lane_sparse() {
+	local d=$(nss_dev) v=$(uci -q get nss.offload.sparse_tid | tr -d ' ') nl n one
+
+	[ -n "$d" ] && [ -w "${d}lane_sparse_tid" ] || return 0
+	[ -n "$v" ] || v=5
+	nl=$(tr ',' '\n' < "${d}lane_inflight" | grep -c .)
+	case "$v" in *,*) ;; *) one=$v; n=1; while [ $n -lt "$nl" ]; do v="$v,$one"; n=$((n + 1)); done ;; esac
+	echo "$v" > "${d}lane_sparse_tid" 2>/dev/null ||
+		log "nss.offload.sparse_tid '$v' refused (0-7, one value or one per lane: $nl) -- left as it was"
+}
+
+lane_profile() {
+	local d=$(nss_dev) p=$(uci -q get nss.offload.profile) n k v
+	local nl
+
+	[ -n "$d" ] && [ -w "${d}lane_aql_us" ] || return 0
+	nl=$(tr ',' '\n' < "${d}lane_inflight" | grep -c .)
+	[ -n "$p" ] || p=balanced
+	[ "$(uci -q get nss.$p)" = profile ] || log "nss.offload.profile '$p' is not a profile section -- the firmware's defaults"
+	for k in aql_us codel_us capmax; do
+		v=$(uci -q get nss.$p.$k | tr -d ' ')
+		[ -n "$v" ] || v=0
+		case "$v" in
+		*,*) ;;
+		*) n=1; local one=$v; while [ $n -lt "$nl" ]; do v="$v,$one"; n=$((n + 1)); done ;;
+		esac
+		echo "$v" > "${d}lane_$k" 2>/dev/null ||
+			log "nss.$p.$k '$v' refused (one value, or one per lane: $nl) -- left as it was"
+	done
+}
+
+
+lane_fallback() {
+	local v=$(uci -q get nss.offload.lane_fallback)
+	case "$v" in 1) ;; *) v=0 ;; esac
+	[ -w /sys/module/nss_wifi/parameters/lanewd_fallback ] || return 0
+	echo "$v" > /sys/module/nss_wifi/parameters/lanewd_fallback
+	log "lane watchdog: automatic fallback $([ "$v" = 1 ] && echo on || echo off)"
+}
+
+# the core clock governor (nss-wifi's dvfs): on unless nss.offload.dvfs is 0
+core_dvfs() {
+	local v=$(uci -q get nss.offload.dvfs)
+	case "$v" in 0) ;; *) v=1 ;; esac
+	[ -w /sys/module/nss_wifi/parameters/dvfs ] || return 0
+	echo "$v" > /sys/module/nss_wifi/parameters/dvfs
+	log "core clock: $([ "$v" = 1 ] && echo "scaled to the load" || echo "fixed at the top step")"
+}
+
+# the AP's QoS map, which the downlink's TID follows as mac80211's does on the native path: the first
+# AP's iw_qos_map_set, hostapd.sh's own default when unset, none when it is not a list (as hostapd.sh)
+qos_map() {
+	local v= i=0 m
+	[ -w /sys/module/nss_wifi/parameters/qos_map ] || return 0
+	while m=$(uci -q get wireless.@wifi-iface[$i].mode); do
+		if [ "$m" = ap ] && [ "$(uci -q get wireless.@wifi-iface[$i].disabled)" != 1 ]; then
+			v=$(uci -q get wireless.@wifi-iface[$i].iw_qos_map_set) ||
+				v=0,0,2,16,1,1,255,255,18,22,24,38,40,40,44,46,48,56
+			break
+		fi
+		i=$((i + 1))
+	done
+	case "$v" in *,*) ;; *) v= ;; esac
+	echo -n "$v" > /sys/module/nss_wifi/parameters/qos_map
+	log "downlink TID: $([ -n "$v" ] && echo "the QoS map $v" || echo "RFC 8325 default (no QoS map)")"
+}
+
+start_service() {
+	local fw infl bufs wf rp d st
+
+	[ "$(uci -q get nss.offload.enabled)" = 1 ] || return 0
+	[ -f /lib/modules/$(uname -r)/nss-wifi.ko ] || return 0
+	if [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" != 1 ]; then
+		log "hardware flow offloading is off (LuCI: Firewall -> Routing/NAT offloading) -- the NSS WiFi offload needs it; staying native"
+		return 0
+	fi
+	st=$(nss_state)
+	case "$st" in
+	waiting | armed | granted) log "nss-wifi is $st already"; return 0 ;;
+	revoked | stopped | failed)
+		log "nss-wifi is $st: reloading it"
+		rmmod nss_wifi 2>/dev/null || { log "nss-wifi could not be removed -- WiFi stays native"; return 1; } ;;
+	esac
+
+	fw=$(uci -q get nss.offload.firmware)
+	infl=$(uci -q get nss.offload.inflight)
+	bufs=$(uci -q get nss.offload.buffers)
+	wf=$(uci -q get nss.offload.wifi_flows)
+	valid_list "$infl" || { log "nss.offload.inflight '$infl' is not N[,N...] -- ignored"; infl=; }
+	valid_list "$bufs" || { log "nss.offload.buffers '$bufs' is not N[,N...] -- ignored"; bufs=; }
+
+	# the image goes to the core before nss-wifi boots it: the override, else the device
+	# tree's. The core keeps whatever name it was given last, so clearing an override
+	# must write the device tree's back, or the next start boots the old override again.
+	rp=$(nss_rproc)
+	if [ -n "$rp" ]; then
+		img=$(tr -d '\0' < "$rp/device/of_node/firmware-name" 2>/dev/null)
+		case "$fw" in
+		"") ;;
+		*/* | .*) log "nss.offload.firmware '$fw' is not a plain file name -- using the device tree's image" ;;
+		*) if [ -f "/lib/firmware/qcom/ipq8074/$fw" ]; then
+			img="qcom/ipq8074/$fw"
+		   else
+			log "nss.offload.firmware '$fw' is not in /lib/firmware/qcom/ipq8074 -- using the device tree's image"
+		   fi ;;
+		esac
+		[ -n "$img" ] && [ "$(cat "$rp/state")" = offline ] && echo "$img" > "$rp/firmware"
+	fi
+
+	[ -d /sys/module/nss_wifi ] || insmod /lib/modules/$(uname -r)/nss-wifi.ko
+	d=$(nss_dev)
+	if [ -z "$d" ]; then
+		log "nss-wifi did not bind: $(dmesg | grep -E "nss-wifi" | tail -1 | cut -c16-) -- staying native"
+		rmmod nss_wifi 2>/dev/null
+		return 1
+	fi
+	[ -n "$bufs" ] && { echo "$bufs" > "${d}lane_buffers" ||
+		log "nss.offload.buffers '$bufs' refused (one value per lane, 64 up to $(cat "${d}lane_buffers_max")) -- the driver's"; }
+	[ -n "$infl" ] && { echo "$infl" > "${d}lane_inflight" ||
+		log "nss.offload.inflight '$infl' refused (one value per lane) -- the driver's"; }
+	[ -w $Q/wifi_flows ] && { [ "$wf" = 0 ] && echo N || echo Y; } > $Q/wifi_flows
+	lane_fallback
+	lane_profile
+	lane_sparse
+	core_dvfs
+	qos_map
+	start_options > "$STAMP"
+	echo 1 > "${d}arm" && log "arm requested: nss-wifi arms once each radio has an AP or an associated station"
+}
+
+# the options that take effect when the offload starts
+start_options() {
+	echo "$(uci -q get nss.offload.firmware)|$(uci -q get nss.offload.inflight)|$(uci -q get nss.offload.buffers)|$(uci -q get nss.offload.wifi_flows)"
+}
+
+stop_service() {
+	local st=$(nss_state)
+
+	rm -f "$STAMP"
+	[ -d /sys/module/nss_wifi ] || return 0
+	rmmod nss_wifi 2>/dev/null && log "stop: nss-wifi removed (${st:-unbound}): WiFi is native" ||
+		log "stop: nss-wifi could not be removed (${st:-unbound})"
+}
+
+reload_service() {
+	if [ "$(uci -q get nss.offload.enabled)" != 1 ]; then
+		stop_service
+		return 0
+	fi
+	[ -d /sys/module/nss_wifi ] || { start_service; return; }
+	if [ "$(start_options)" != "$(cat "$STAMP" 2>/dev/null)" ]; then
+		log "reload: a start-time option changed -- restarting the offload"
+		stop_service
+		start_service
+		return
+	fi
+	lane_fallback
+	lane_profile
+	lane_sparse
+	core_dvfs
+}
+
+service_triggers() {
+	procd_add_reload_trigger "nss"
+}
