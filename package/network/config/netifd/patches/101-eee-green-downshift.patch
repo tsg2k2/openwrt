@@ -1,0 +1,523 @@
+diff -urN a/device.c b/device.c
+--- a/device.c	2026-10-28 06:07:58.000000000 -0400
++++ b/device.c	2026-11-18 19:20:19.064981527 -0500
+@@ -90,6 +90,10 @@
+ 	[DEV_ATTR_PSE_PODL] = { .name = "pse_podl", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_PSE_POWER_LIMIT] = { .name = "pse_power_limit", .type = BLOBMSG_TYPE_INT32 },
+ 	[DEV_ATTR_PSE_PRIORITY] = { .name = "pse_priority", .type = BLOBMSG_TYPE_INT32 },
++	[DEV_ATTR_GREEN] = { .name = "green", .type = BLOBMSG_TYPE_BOOL },
++	[DEV_ATTR_DOWNSHIFT] = { .name = "downshift", .type = BLOBMSG_TYPE_BOOL },
++	[DEV_ATTR_MDIX] = { .name = "mdix", .type = BLOBMSG_TYPE_STRING },
++	[DEV_ATTR_MASTER_SLAVE] = { .name = "master_slave", .type = BLOBMSG_TYPE_STRING },
+ };
+ 
+ const struct uci_blob_param_list device_attr_list = {
+@@ -363,6 +367,10 @@
+ 	n->autoneg = s->flags & DEV_OPT_AUTONEG ? s->autoneg : os->autoneg;
+ 	n->gro = s->flags & DEV_OPT_GRO ? s->gro : os->gro;
+ 	n->eee = s->flags & DEV_OPT_EEE ? s->eee : os->eee;
++	n->green = s->flags & DEV_OPT_GREEN ? s->green : os->green;
++	n->downshift = s->flags & DEV_OPT_DOWNSHIFT ? s->downshift : os->downshift;
++	n->mdix = s->flags & DEV_OPT_MDIX ? s->mdix : os->mdix;
++	n->master_slave = s->flags & DEV_OPT_MASTER_SLAVE ? s->master_slave : os->master_slave;
+ 	n->master_ifindex = s->flags & DEV_OPT_MASTER ? s->master_ifindex : os->master_ifindex;
+ 	n->pse = s->flags & DEV_OPT_PSE ? s->pse : os->pse;
+ 	n->pse_podl = s->flags & DEV_OPT_PSE_PODL ? s->pse_podl : os->pse_podl;
+@@ -703,6 +711,48 @@
+ 		s->flags |= DEV_OPT_EEE;
+ 	}
+ 
++	if ((cur = tb[DEV_ATTR_GREEN])) {
++		s->green = blobmsg_get_bool(cur);
++		s->flags |= DEV_OPT_GREEN;
++	}
++
++	if ((cur = tb[DEV_ATTR_DOWNSHIFT])) {
++		s->downshift = blobmsg_get_bool(cur);
++		s->flags |= DEV_OPT_DOWNSHIFT;
++	}
++
++	if ((cur = tb[DEV_ATTR_MDIX])) {
++		const char *v = blobmsg_get_string(cur);
++
++		if (!strcmp(v, "auto"))
++			s->mdix = NETIFD_MDI_AUTO;
++		else if (!strcmp(v, "mdi"))
++			s->mdix = NETIFD_MDI;
++		else if (!strcmp(v, "mdix"))
++			s->mdix = NETIFD_MDI_X;
++		else
++			D(DEVICE, "Invalid mdix '%s' for device %s", v, dev->ifname);
++		if (s->mdix)
++			s->flags |= DEV_OPT_MDIX;
++	}
++
++	if ((cur = tb[DEV_ATTR_MASTER_SLAVE])) {
++		const char *v = blobmsg_get_string(cur);
++
++		if (!strcmp(v, "preferred-master"))
++			s->master_slave = NETIFD_MS_MASTER_PREFERRED;
++		else if (!strcmp(v, "preferred-slave"))
++			s->master_slave = NETIFD_MS_SLAVE_PREFERRED;
++		else if (!strcmp(v, "forced-master"))
++			s->master_slave = NETIFD_MS_MASTER_FORCE;
++		else if (!strcmp(v, "forced-slave"))
++			s->master_slave = NETIFD_MS_SLAVE_FORCE;
++		else
++			D(DEVICE, "Invalid master_slave '%s' for device %s", v, dev->ifname);
++		if (s->master_slave)
++			s->flags |= DEV_OPT_MASTER_SLAVE;
++	}
++
+ 	if ((cur = tb[DEV_ATTR_PSE])) {
+ 		s->pse = blobmsg_get_bool(cur);
+ 		s->flags |= DEV_OPT_PSE;
+@@ -1790,6 +1840,15 @@
+ 			blobmsg_add_u8(b, "gro", st.gro);
+ 		if (st.flags & DEV_OPT_EEE)
+ 			blobmsg_add_u8(b, "eee", st.eee);
++		if (st.flags & DEV_OPT_GREEN)
++			blobmsg_add_u8(b, "green", st.green);
++		if (st.flags & DEV_OPT_DOWNSHIFT)
++			blobmsg_add_u8(b, "downshift", st.downshift);
++		if (st.flags & DEV_OPT_MDIX)
++			blobmsg_add_string(b, "mdix", st.mdix == NETIFD_MDI ? "mdi" :
++					   st.mdix == NETIFD_MDI_X ? "mdix" : "auto");
++		if (st.flags & DEV_OPT_MASTER_SLAVE)
++			blobmsg_add_u32(b, "master_slave", st.master_slave);
+ 	}
+ 
+ 	s = blobmsg_open_table(b, "statistics");
+diff -urN a/device.h b/device.h
+--- a/device.h	2026-10-28 06:07:58.000000000 -0400
++++ b/device.h	2026-11-18 19:20:19.065086457 -0500
+@@ -91,6 +91,10 @@
+ 	DEV_ATTR_PSE_PODL,
+ 	DEV_ATTR_PSE_POWER_LIMIT,
+ 	DEV_ATTR_PSE_PRIORITY,
++	DEV_ATTR_GREEN,
++	DEV_ATTR_DOWNSHIFT,
++	DEV_ATTR_MDIX,
++	DEV_ATTR_MASTER_SLAVE,
+ 
+ 	/* No DEV_OPT_* counterpart; carry data consumed outside flags. */
+ 	DEV_ATTR_TYPE,
+@@ -194,10 +198,24 @@
+ 	DEV_OPT_PSE_PODL			= 1ULL << DEV_ATTR_PSE_PODL,
+ 	DEV_OPT_PSE_POWER_LIMIT			= 1ULL << DEV_ATTR_PSE_POWER_LIMIT,
+ 	DEV_OPT_PSE_PRIORITY			= 1ULL << DEV_ATTR_PSE_PRIORITY,
++	DEV_OPT_GREEN				= 1ULL << DEV_ATTR_GREEN,
++	DEV_OPT_DOWNSHIFT			= 1ULL << DEV_ATTR_DOWNSHIFT,
++	DEV_OPT_MDIX				= 1ULL << DEV_ATTR_MDIX,
++	DEV_OPT_MASTER_SLAVE			= 1ULL << DEV_ATTR_MASTER_SLAVE,
+ 
+ 	DEV_OPT_DEFAULT_MACADDR			= 1ULL << 63,
+ };
+ 
++/* the kernel's ETH_TP_MDI* and MASTER_SLAVE_CFG_* values, which
++ * linux/ethtool.h cannot be included here to give (it clashes with libc) */
++#define NETIFD_MDI			1
++#define NETIFD_MDI_X			2
++#define NETIFD_MDI_AUTO			3
++#define NETIFD_MS_MASTER_PREFERRED	2
++#define NETIFD_MS_SLAVE_PREFERRED	3
++#define NETIFD_MS_MASTER_FORCE		4
++#define NETIFD_MS_SLAVE_FORCE		5
++
+ #define DEV_OPT_LIVE_APPLY_MASK \
+ 	(((uint64_t)1 << __DEV_ATTR_LIVE_APPLY_MAX) - 1)
+ 
+@@ -295,6 +313,10 @@
+ 	bool gro;
+ 	int master_ifindex;
+ 	bool eee;
++	bool green;
++	bool downshift;
++	uint8_t mdix;		/* NETIFD_MDI_* */
++	uint8_t master_slave;	/* NETIFD_MS_* */
+ 	bool pse;
+ 	bool pse_podl;
+ 	unsigned int pse_power_limit;
+diff -urN a/system-linux.c b/system-linux.c
+--- a/system-linux.c	2026-11-14 21:56:45.025064511 -0500
++++ b/system-linux.c	2026-11-18 19:22:37.906693779 -0500
+@@ -2467,15 +2467,158 @@
+ 		.ifr_data = (caddr_t)&eeecmd,
+ 	};
+ 
++	/*
++	 * ETHTOOL_SEEE sets every field, so start from the current settings:
++	 * a zeroed request would clear the advertisement and turn transmit
++	 * LPI off, leaving EEE "enabled" but never entering low power idle.
++	 */
+ 	memset(&eeecmd, 0, sizeof(eeecmd));
++	eeecmd.cmd = ETHTOOL_GEEE;
++	strncpy(ifr.ifr_name, dev->ifname, sizeof(ifr.ifr_name) - 1);
++
++	if (ioctl(sock_ioctl, SIOCETHTOOL, &ifr) != 0) {
++		netifd_log_message(L_WARNING, "cannot get eee for device %s", dev->ifname);
++		return;
++	}
++
+ 	eeecmd.cmd = ETHTOOL_SEEE;
+ 	eeecmd.eee_enabled = s->eee;
+-	strncpy(ifr.ifr_name, dev->ifname, sizeof(ifr.ifr_name) - 1);
++	eeecmd.tx_lpi_enabled = s->eee;
+ 
+ 	if (ioctl(sock_ioctl, SIOCETHTOOL, &ifr) != 0)
+ 		netifd_log_message(L_WARNING, "cannot set eee %d for device %s", s->eee, dev->ifname);
+ }
+ 
++/* Downshift count turned on by "option downshift 1"; the PHY default on
++ * Aquantia, and within the 4-bit count every driver accepts. */
++#define NETIFD_DOWNSHIFT_COUNT	4
++
++static int
++system_phy_tunable(struct device *dev, __u32 cmd, __u32 id, __u32 type_id,
++		   __u32 len, void *data)
++{
++	struct {
++		struct ethtool_tunable t;
++		__u8 data[4];
++	} tun;
++	struct ifreq ifr = {
++		.ifr_data = (caddr_t)&tun,
++	};
++	int ret;
++
++	memset(&tun, 0, sizeof(tun));
++	tun.t.cmd = cmd;
++	tun.t.id = id;
++	tun.t.type_id = type_id;
++	tun.t.len = len;
++	if (cmd == ETHTOOL_PHY_STUNABLE)
++		memcpy(tun.data, data, len);
++	strncpy(ifr.ifr_name, dev->ifname, sizeof(ifr.ifr_name) - 1);
++
++	ret = ioctl(sock_ioctl, SIOCETHTOOL, &ifr);
++	if (!ret && cmd == ETHTOOL_PHY_GTUNABLE)
++		memcpy(data, tun.data, len);
++
++	return ret;
++}
++
++static void
++system_set_ethtool_green(struct device *dev, struct device_settings *s)
++{
++	__u16 val = s->green ? ETHTOOL_PHY_EDPD_DFLT_TX_MSECS : ETHTOOL_PHY_EDPD_DISABLE;
++
++	if (system_phy_tunable(dev, ETHTOOL_PHY_STUNABLE, ETHTOOL_PHY_EDPD,
++			       ETHTOOL_TUNABLE_U16, sizeof(val), &val))
++		netifd_log_message(L_WARNING, "cannot set green %d for device %s", s->green, dev->ifname);
++}
++
++static void
++system_set_ethtool_downshift(struct device *dev, struct device_settings *s)
++{
++	__u8 val = s->downshift ? NETIFD_DOWNSHIFT_COUNT : DOWNSHIFT_DEV_DISABLE;
++
++	if (system_phy_tunable(dev, ETHTOOL_PHY_STUNABLE, ETHTOOL_PHY_DOWNSHIFT,
++			       ETHTOOL_TUNABLE_U8, sizeof(val), &val))
++		netifd_log_message(L_WARNING, "cannot set downshift %d for device %s", s->downshift, dev->ifname);
++}
++
++static int system_get_master_slave(struct device *dev, uint8_t *cfg, uint8_t *state);
++
++_Static_assert(NETIFD_MDI == ETH_TP_MDI && NETIFD_MDI_X == ETH_TP_MDI_X &&
++	       NETIFD_MDI_AUTO == ETH_TP_MDI_AUTO, "MDI values");
++_Static_assert(NETIFD_MS_MASTER_PREFERRED == MASTER_SLAVE_CFG_MASTER_PREFERRED &&
++	       NETIFD_MS_SLAVE_FORCE == MASTER_SLAVE_CFG_SLAVE_FORCE, "master/slave values");
++
++/* What the port's PHY can do, for the UI: a key is present only when the
++ * port supports it, and holds the live state. */
++static void
++system_add_power_info(struct device *dev, struct blob_buf *b,
++		      const struct ethtool_link_settings *req)
++{
++	static const char * const ms_cfg[] = {
++		[MASTER_SLAVE_CFG_MASTER_PREFERRED] = "preferred-master",
++		[MASTER_SLAVE_CFG_SLAVE_PREFERRED] = "preferred-slave",
++		[MASTER_SLAVE_CFG_MASTER_FORCE] = "forced-master",
++		[MASTER_SLAVE_CFG_SLAVE_FORCE] = "forced-slave",
++	};
++	static const char * const ms_state[] = {
++		[MASTER_SLAVE_STATE_MASTER] = "master",
++		[MASTER_SLAVE_STATE_SLAVE] = "slave",
++		[MASTER_SLAVE_STATE_ERR] = "error",
++	};
++	uint8_t cfg, state;
++	struct ethtool_eee eeecmd;
++	struct ifreq ifr = {
++		.ifr_data = (caddr_t)&eeecmd,
++	};
++	__u16 edpd;
++	__u8 ds;
++	void *c, *d;
++
++	c = blobmsg_open_table(b, "phy-features");
++
++	memset(&eeecmd, 0, sizeof(eeecmd));
++	eeecmd.cmd = ETHTOOL_GEEE;
++	strncpy(ifr.ifr_name, dev->ifname, sizeof(ifr.ifr_name) - 1);
++
++	if (!ioctl(sock_ioctl, SIOCETHTOOL, &ifr) && eeecmd.supported) {
++		d = blobmsg_open_table(b, "eee");
++		blobmsg_add_u8(b, "enabled", !!eeecmd.eee_enabled);
++		blobmsg_add_u8(b, "tx_lpi", !!eeecmd.tx_lpi_enabled);
++		blobmsg_add_u8(b, "active", !!eeecmd.eee_active);
++		blobmsg_close_table(b, d);
++	}
++
++	if (!system_phy_tunable(dev, ETHTOOL_PHY_GTUNABLE, ETHTOOL_PHY_EDPD,
++				ETHTOOL_TUNABLE_U16, sizeof(edpd), &edpd))
++		blobmsg_add_u8(b, "green", edpd != ETHTOOL_PHY_EDPD_DISABLE);
++
++	if (!system_phy_tunable(dev, ETHTOOL_PHY_GTUNABLE, ETHTOOL_PHY_DOWNSHIFT,
++				ETHTOOL_TUNABLE_U8, sizeof(ds), &ds))
++		blobmsg_add_u8(b, "downshift", ds != DOWNSHIFT_DEV_DISABLE);
++
++	/* eth_tp_mdix_ctrl stays ETH_TP_MDI_INVALID where it cannot be set */
++	if (req->eth_tp_mdix_ctrl != ETH_TP_MDI_INVALID) {
++		d = blobmsg_open_table(b, "mdix");
++		blobmsg_add_string(b, "ctrl", req->eth_tp_mdix_ctrl == ETH_TP_MDI ? "mdi" :
++				   req->eth_tp_mdix_ctrl == ETH_TP_MDI_X ? "mdix" : "auto");
++		blobmsg_add_string(b, "state", req->eth_tp_mdix == ETH_TP_MDI ? "mdi" :
++				   req->eth_tp_mdix == ETH_TP_MDI_X ? "mdix" : "unknown");
++		blobmsg_close_table(b, d);
++	}
++
++	if (!system_get_master_slave(dev, &cfg, &state) &&
++	    cfg < ARRAY_SIZE(ms_cfg) && ms_cfg[cfg]) {
++		d = blobmsg_open_table(b, "master_slave");
++		blobmsg_add_string(b, "cfg", ms_cfg[cfg]);
++		blobmsg_add_string(b, "state", state < ARRAY_SIZE(ms_state) && ms_state[state] ?
++				   ms_state[state] : "unknown");
++		blobmsg_close_table(b, d);
++	}
++
++	blobmsg_close_table(b, c);
++}
++
+ /*
+  * PSE (Power Sourcing Equipment) genetlink functions
+  * Uses ethtool netlink interface to get/set PoE port configuration
+@@ -2750,6 +2893,168 @@
+ 	return 0;
+ }
+ 
++/* Master/slave only goes through ethtool netlink: the ioctl refuses it. */
++static int system_set_master_slave(struct device *dev, uint8_t cfg)
++{
++	struct pse_set_cb_data cb_data = { .pending = 1 };
++	struct nl_msg *msg;
++	struct nlattr *hdr;
++	struct nl_cb *cb;
++	int ret;
++
++	if (!sock_genl || ethtool_family < 0)
++		return -EOPNOTSUPP;
++
++	cb = nl_cb_alloc(NL_CB_DEFAULT);
++	msg = nlmsg_alloc();
++	if (!cb || !msg)
++		goto nomem;
++
++	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
++			 0, 0, ETHTOOL_MSG_LINKMODES_SET, 1))
++		goto nomem;
++
++	hdr = nla_nest_start(msg, ETHTOOL_A_LINKMODES_HEADER | NLA_F_NESTED);
++	if (!hdr)
++		goto nomem;
++	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
++	nla_nest_end(msg, hdr);
++	nla_put_u8(msg, ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG, cfg);
++
++	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_pse_set_ack, &cb_data);
++	nl_cb_err(cb, NL_CB_CUSTOM, cb_pse_set_error, &cb_data);
++
++	ret = nl_send_auto_complete(sock_genl, msg);
++	nlmsg_free(msg);
++	msg = NULL;
++	if (ret < 0)
++		cb_data.pending = 0;
++
++	while (cb_data.pending > 0) {
++		ret = nl_recvmsgs(sock_genl, cb);
++		if (ret < 0) {
++			cb_data.pending = 0;
++			cb_data.err = ret;
++		}
++	}
++	nl_cb_put(cb);
++
++	if (ret < 0 || cb_data.err)
++		netifd_log_message(L_WARNING, "cannot set master_slave %u for device %s: %d",
++				   cfg, dev->ifname, ret < 0 ? ret : cb_data.err);
++	return ret < 0 ? ret : cb_data.err;
++
++nomem:
++	if (msg)
++		nlmsg_free(msg);
++	if (cb)
++		nl_cb_put(cb);
++	return -ENOMEM;
++}
++
++struct ms_get_data {
++	int pending;
++	int err;
++	int valid;
++	uint8_t cfg;
++	uint8_t state;
++};
++
++static int cb_ms_get_reply(struct nl_msg *msg, void *arg)
++{
++	struct nlattr *tb[ETHTOOL_A_LINKMODES_MAX + 1];
++	struct nlmsghdr *nlh = nlmsg_hdr(msg);
++	struct ms_get_data *data = arg;
++	struct genlmsghdr *ghdr;
++
++	if (nlh->nlmsg_type != ethtool_family)
++		return NL_SKIP;
++
++	ghdr = nlmsg_data(nlh);
++	if (nla_parse(tb, ETHTOOL_A_LINKMODES_MAX, genlmsg_attrdata(ghdr, 0),
++		      genlmsg_attrlen(ghdr, 0), NULL) < 0)
++		return NL_SKIP;
++
++	if (tb[ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG] &&
++	    tb[ETHTOOL_A_LINKMODES_MASTER_SLAVE_STATE]) {
++		data->cfg = nla_get_u8(tb[ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG]);
++		data->state = nla_get_u8(tb[ETHTOOL_A_LINKMODES_MASTER_SLAVE_STATE]);
++		data->valid = 1;
++	}
++
++	return NL_OK;
++}
++
++static int cb_ms_get_done(struct nl_msg *msg, void *arg)
++{
++	((struct ms_get_data *)arg)->pending = 0;
++	return NL_STOP;
++}
++
++static int cb_ms_get_error(struct sockaddr_nl *nla, struct nlmsgerr *nlerr, void *arg)
++{
++	struct ms_get_data *data = arg;
++
++	data->pending = 0;
++	data->err = nlerr->error;
++	return NL_STOP;
++}
++
++static int system_get_master_slave(struct device *dev, uint8_t *cfg, uint8_t *state)
++{
++	struct ms_get_data data = { .pending = 1 };
++	struct nl_msg *msg;
++	struct nlattr *hdr;
++	struct nl_cb *cb;
++	int ret;
++
++	if (!sock_genl || ethtool_family < 0)
++		return -EOPNOTSUPP;
++
++	cb = nl_cb_alloc(NL_CB_DEFAULT);
++	if (!cb)
++		return -ENOMEM;
++	msg = nlmsg_alloc();
++	if (!msg) {
++		nl_cb_put(cb);
++		return -ENOMEM;
++	}
++
++	if (!genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ethtool_family,
++			 0, 0, ETHTOOL_MSG_LINKMODES_GET, 1) ||
++	    !(hdr = nla_nest_start(msg, ETHTOOL_A_LINKMODES_HEADER | NLA_F_NESTED))) {
++		nlmsg_free(msg);
++		nl_cb_put(cb);
++		return -ENOMEM;
++	}
++	nla_put_string(msg, ETHTOOL_A_HEADER_DEV_NAME, dev->ifname);
++	nla_nest_end(msg, hdr);
++
++	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_ms_get_reply, &data);
++	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_ms_get_done, &data);
++	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_ms_get_done, &data);
++	nl_cb_err(cb, NL_CB_CUSTOM, cb_ms_get_error, &data);
++
++	ret = nl_send_auto_complete(sock_genl, msg);
++	nlmsg_free(msg);
++	if (ret < 0)
++		data.pending = 0;
++
++	while (data.pending > 0) {
++		ret = nl_recvmsgs(sock_genl, cb);
++		if (ret < 0)
++			data.pending = 0;
++	}
++	nl_cb_put(cb);
++
++	if (!data.valid)
++		return -ENOENT;
++
++	*cfg = data.cfg;
++	*state = data.state;
++	return 0;
++}
++
+ static void
+ system_set_ethtool_settings(struct device *dev, struct device_settings *s)
+ {
+@@ -2769,12 +3074,22 @@
+ 	if (s->flags & DEV_OPT_EEE)
+ 		system_set_ethtool_eee_settings(dev, s);
+ 
++	if (s->flags & DEV_OPT_GREEN)
++		system_set_ethtool_green(dev, s);
++
++	if (s->flags & DEV_OPT_DOWNSHIFT)
++		system_set_ethtool_downshift(dev, s);
++
++	if (s->flags & DEV_OPT_MASTER_SLAVE)
++		system_set_master_slave(dev, s->master_slave);
++
+ 	/* Apply PSE (PoE) settings if configured */
+ 	if (s->flags & (DEV_OPT_PSE | DEV_OPT_PSE_PODL | DEV_OPT_PSE_POWER_LIMIT | DEV_OPT_PSE_PRIORITY))
+ 		system_pse_set(dev, s);
+ 
+ 	/* Avoid a rmw ioctl call if nothing needs to be changed. */
+-	if (!(s->flags & (DEV_OPT_AUTONEG | DEV_OPT_SPEED | DEV_OPT_DUPLEX | DEV_OPT_PAUSE | DEV_OPT_ASYM_PAUSE)))
++	if (!(s->flags & (DEV_OPT_AUTONEG | DEV_OPT_SPEED | DEV_OPT_DUPLEX | DEV_OPT_PAUSE | DEV_OPT_ASYM_PAUSE |
++			  DEV_OPT_MDIX)))
+ 		return;
+ 
+ 	memset(&ecmd, 0, sizeof(ecmd));
+@@ -2832,6 +3147,9 @@
+ 		}
+ 	}
+ 
++	if ((s->flags & DEV_OPT_MDIX) && ecmd.req.eth_tp_mdix_ctrl != ETH_TP_MDI_INVALID)
++		ecmd.req.eth_tp_mdix_ctrl = s->mdix;
++
+ 	ecmd.req.cmd = ETHTOOL_SLINKSETTINGS;
+ 	ioctl(sock_ioctl, SIOCETHTOOL, &ifr);
+ }
+@@ -3158,6 +3476,8 @@
+ 			  DEV_OPT_PAUSE | DEV_OPT_ASYM_PAUSE |
+ 			  DEV_OPT_RXPAUSE | DEV_OPT_TXPAUSE |
+ 			  DEV_OPT_AUTONEG | DEV_OPT_EEE |
++			  DEV_OPT_GREEN | DEV_OPT_DOWNSHIFT |
++			  DEV_OPT_MDIX | DEV_OPT_MASTER_SLAVE |
+ 			  DEV_OPT_PSE | DEV_OPT_PSE_PODL |
+ 			  DEV_OPT_PSE_POWER_LIMIT | DEV_OPT_PSE_PRIORITY))
+ 		system_set_ethtool_settings(dev, s);
+@@ -3898,6 +4218,7 @@
+ 	}
+ 	blobmsg_add_string(b, "port", medium);
+ 	blobmsg_add_u8(b, "autoneg", !!ecmd.req.autoneg);
++	system_add_power_info(dev, b, &ecmd.req);
+ 
+ 	c = blobmsg_open_table(b, "flow-control");
+ 	blobmsg_add_u8(b, "autoneg", pause_autoneg);
