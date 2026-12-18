@@ -986,6 +986,8 @@ static int qca_ppe_setup(struct dsa_switch *ds)
 		ppe_port_cnt_enable(priv, i);
 	}
 
+	/* before anything allocates a VSI */
+	set_bit(PPE_WIFI_L3_IF, priv->vsi_bitmap);
 	qca_ppe_vlan_setup(ds);
 
 	set_bit(0, priv->vsi_bitmap);
@@ -1375,6 +1377,16 @@ static int qca_ppe_fill_available_pcs(struct phylink_config *config,
 					num_possible_pcs);
 }
 
+/* "qcom,phy-controlled-eee": the port's PHY enters and leaves LPI on the
+ * line by itself, buffering what the MAC sends meanwhile, so EEE needs
+ * nothing from the MAC.  The XGMAC behind USXGMII has no LPI of its own,
+ * so this is the only EEE such a port can have.
+ */
+static bool qca_ppe_phy_controlled_eee(struct dsa_port *dp)
+{
+	return of_property_read_bool(dp->dn, "qcom,phy-controlled-eee");
+}
+
 static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 				     struct phylink_config *config)
 {
@@ -1442,10 +1454,23 @@ static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 		/* phylink sets the PHY EEE advertisement from lpi_capabilities
 		 * alone, and the XPCS behind USXGMII and 10GBASE-R reports no
 		 * EEE ability, so EEE is offered only on a port whose phy-mode
-		 * has MAC LPI.
+		 * has MAC LPI, or whose PHY runs EEE on its own.
 		 */
-		if (of_get_phy_mode(dp->dn, &mode) ||
-		    !test_bit(mode, config->lpi_interfaces))
+		if (of_get_phy_mode(dp->dn, &mode))
+			return;
+
+		if (qca_ppe_phy_controlled_eee(dp) &&
+		    (mode == PHY_INTERFACE_MODE_USXGMII ||
+		     mode == PHY_INTERFACE_MODE_10GBASER)) {
+			__set_bit(mode, config->lpi_interfaces);
+			config->lpi_capabilities = MAC_1000FD | MAC_2500FD |
+						   MAC_5000FD | MAC_10000FD;
+			config->lpi_timer_default = 256;
+			config->eee_enabled_default = true;
+			return;
+		}
+
+		if (!test_bit(mode, config->lpi_interfaces))
 			return;
 
 		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
@@ -1596,10 +1621,18 @@ static void qca_ppe_xgmac_config(struct qca_ppe_priv *priv, int port)
 	regmap_set_bits(priv->regmap, PPE_XGMAC_TX_CONF(xgmac),
 			PPE_XGMAC_JABBER_DISABLE);
 
+	/* GMPSLCE makes the MAC drop anything longer than GPSL as a giant, and
+	 * GPSL resets to 0: left there, every frame past 1518 bytes counts as
+	 * rx_too_long and no MTU above 1500 can work. Accept the largest frame
+	 * the PPE takes, as the GMACs do; the per-port MRU enforces the MTU.
+	 */
 	regmap_update_bits(priv->regmap, PPE_XGMAC_RX_CONF(xgmac),
 			   PPE_XGMAC_GMII_MPLS_LAYER_CK |
-			   PPE_XGMAC_WATCHDOG_DISABLE,
-			   PPE_XGMAC_GMII_MPLS_LAYER_CK);
+			   PPE_XGMAC_WATCHDOG_DISABLE |
+			   PPE_XGMAC_GIANT_SIZE,
+			   PPE_XGMAC_GMII_MPLS_LAYER_CK |
+			   FIELD_PREP(PPE_XGMAC_GIANT_SIZE,
+				      PPE_MAX_FRAME_SIZE));
 
 	regmap_update_bits(priv->regmap, PPE_XGMAC_PACKET_FILTER(xgmac),
 			   PPE_XGMAC_PROMISCUOUS |
@@ -1905,6 +1938,9 @@ static int qca_ppe_mac_enable_tx_lpi(struct phylink_config *config, u32 timer,
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 	struct qca_ppe_priv *priv = ds_to_priv(dp->ds);
 
+	if (qca_ppe_phy_controlled_eee(dp))
+		return 0;
+
 	regmap_write(priv->regmap, PPE_LPI_1US_CNT, PPE_LPI_CLK_MHZ);
 	regmap_write(priv->regmap, PPE_LPI_PORT_TIMER(dp->index),
 		     FIELD_PREP(PPE_LPI_WAKEUP_TIMER, PPE_LPI_WAKE_US) |
@@ -1920,6 +1956,9 @@ static void qca_ppe_mac_disable_tx_lpi(struct phylink_config *config)
 {
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 	struct qca_ppe_priv *priv = ds_to_priv(dp->ds);
+
+	if (qca_ppe_phy_controlled_eee(dp))
+		return;
 
 	regmap_clear_bits(priv->regmap, PPE_LPI_ENABLE, BIT(dp->index - 1));
 }
@@ -3138,6 +3177,23 @@ static const struct regmap_config ppe_regmap_cfg = {
 	.val_bits = 32,
 };
 
+/* There is one PPE per SoC, and the NSS WiFi-offload probes need its register
+ * window from a module that cannot be given the platform device: they read the
+ * per-queue counters the offloaded downlink lands in, and the uplink inject
+ * arm programs the queue mapping for the port it injects to.  Publishing the
+ * driver's own regmap keeps a single owner of the block - the alternative is a
+ * second ioremap of registers this driver is actively writing.
+ */
+static struct qca_ppe_priv *qca_ppe_instance;
+
+struct regmap *qca_ppe_regmap_get(void)
+{
+	struct qca_ppe_priv *priv = READ_ONCE(qca_ppe_instance);
+
+	return priv ? priv->regmap : NULL;
+}
+EXPORT_SYMBOL_GPL(qca_ppe_regmap_get);
+
 static int qca_ppe_probe(struct platform_device *pdev)
 {
 	struct regmap_config regmap_cfg;
@@ -3290,6 +3346,7 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	ppe_vp_debugfs_init(priv);
 
 	platform_set_drvdata(pdev, priv);
+	WRITE_ONCE(qca_ppe_instance, priv);
 
 	return 0;
 
@@ -3307,6 +3364,7 @@ static void qca_ppe_remove(struct platform_device *pdev)
 {
 	struct qca_ppe_priv *priv = platform_get_drvdata(pdev);
 
+	WRITE_ONCE(qca_ppe_instance, NULL);
 	ppe_debugfs_exit(priv);
 	ppe_scheduler_unready(priv);
 	ppe_vp_stop(priv);

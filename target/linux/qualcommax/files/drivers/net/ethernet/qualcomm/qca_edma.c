@@ -36,6 +36,12 @@
 
 #include "qca_edma.h"
 
+/* The NSS reservation lock: a reservation cannot land while the EDMA is being
+ * reset, nor a reset start while one is held.
+ */
+static DEFINE_MUTEX(edma_nss_lock);
+static struct edma_priv *edma_nss_priv;
+
 static void edma_irq_disable_all(struct edma_priv *priv)
 {
 	const struct edma_soc_data *soc = priv->soc;
@@ -2538,22 +2544,29 @@ static void edma_configure_rings(struct edma_priv *priv)
 	}
 }
 
+/* Every ring but the ones the NSS firmware is driving: disabling those under
+ * it stalls its inject or its downlink with nothing to say why.
+ */
 static void edma_rings_disable(struct edma_priv *priv)
 {
 	const struct edma_soc_data *soc = priv->soc;
 	int i;
 
 	for (i = 0; i <= soc->rxdesc_ring; i++)
-		regmap_clear_bits(priv->regmap, EDMA_REG_RXDESC_CTRL(i),
-				  EDMA_RXDESC_RX_EN);
+		if (!(priv->nss.rxdesc & BIT(i)))
+			regmap_clear_bits(priv->regmap, EDMA_REG_RXDESC_CTRL(i),
+					  EDMA_RXDESC_RX_EN);
 
 	for (i = 0; i <= soc->rxfill_ring; i++)
-		regmap_clear_bits(priv->regmap, EDMA_REG_RXFILL_RING_EN(i),
-				  EDMA_RXFILL_RING_EN);
+		if (!(priv->nss.rxfill & BIT(i)))
+			regmap_clear_bits(priv->regmap,
+					  EDMA_REG_RXFILL_RING_EN(i),
+					  EDMA_RXFILL_RING_EN);
 
 	for (i = 0; i <= soc->txdesc_ring; i++)
-		regmap_clear_bits(priv->regmap, EDMA_REG_TXDESC_CTRL(i),
-				  EDMA_TXDESC_TX_EN);
+		if (!(priv->nss.txdesc & BIT(i)))
+			regmap_clear_bits(priv->regmap, EDMA_REG_TXDESC_CTRL(i),
+					  EDMA_TXDESC_TX_EN);
 }
 
 static void edma_rings_enable(struct edma_priv *priv)
@@ -2593,21 +2606,34 @@ static void edma_hw_reset(struct edma_priv *priv)
  * number modulo the queue count. Ring 0 is never given a base address here, so
  * a queue left pointing at it would deliver nowhere.
  */
+static u32 edma_qid_host_ring(struct edma_priv *priv, u32 qid)
+{
+	u32 q = qid < EDMA_RSS_HASHED_QUEUES ?
+		priv->rss_indir[qid % EDMA_RSS_QUEUES] :
+		qid % priv->num_queues;
+
+	return priv->q[q].rxdesc;
+}
+
+/* A queue steered to an NSS ring keeps it: the firmware is reaping it. */
 static void edma_qid2rid_set(struct edma_priv *priv)
 {
 	unsigned int i, j;
-	u32 val;
+	u32 val, old;
 
 	for (i = 0; i < EDMA_QID2RID_DEPTH; i++) {
 		val = 0;
+		old = 0;
+		regmap_read(priv->regmap, EDMA_QID2RID_TABLE_MEM(i), &old);
 		for (j = 0; j < EDMA_QID2RID_QUEUES_PER_ENTRY; j++) {
 			u32 qid = i * EDMA_QID2RID_QUEUES_PER_ENTRY + j;
-			u32 q = qid < EDMA_RSS_HASHED_QUEUES ?
-				priv->rss_indir[qid % EDMA_RSS_QUEUES] :
-				qid % priv->num_queues;
+			u32 mask = EDMA_QID2RID_RING_MASK << (4 * j);
 
-			val |= (priv->q[q].rxdesc & EDMA_QID2RID_RING_MASK) <<
-			       (4 * j);
+			if (test_bit(qid, priv->nss_steered))
+				val |= old & mask;
+			else
+				val |= (edma_qid_host_ring(priv, qid) &
+					EDMA_QID2RID_RING_MASK) << (4 * j);
 		}
 		regmap_write(priv->regmap, EDMA_QID2RID_TABLE_MEM(i), val);
 	}
@@ -3073,9 +3099,11 @@ static int edma_set_rxfh(struct net_device *netdev,
 	if (!rxfh->indir)
 		return 0;
 
+	mutex_lock(&edma_nss_lock);
 	for (i = 0; i < EDMA_RSS_QUEUES; i++)
 		priv->rss_indir[i] = rxfh->indir[i];
 	edma_qid2rid_set(priv);
+	mutex_unlock(&edma_nss_lock);
 
 	return 0;
 }
@@ -4475,8 +4503,8 @@ static void edma_set_xps(struct edma_priv *priv)
  * taking them down and bringing them back - and putting the old ones back if
  * that fails, rather than leaving the conduit without a datapath.
  */
-static int edma_reconfigure(struct edma_priv *priv, int mtu, unsigned int nq,
-			    u16 tx_size, u16 rx_size)
+static int __edma_reconfigure(struct edma_priv *priv, int mtu, unsigned int nq,
+			      u16 tx_size, u16 rx_size)
 {
 	struct page_pool *pools[EDMA_MAX_QUEUES];
 	struct net_device *netdev = priv->netdev;
@@ -4552,6 +4580,660 @@ static int edma_reconfigure(struct edma_priv *priv, int mtu, unsigned int nq,
 
 	return ret;
 }
+
+/* The pools a rebuffer retires, @ret telling which they are: the old ones once swapped out, the
+ * unused new ones on a failure. Runs with NAPI down, as destroying a pool bound to it must.
+ */
+static void edma_rx_rebuffer_finish(struct edma_priv *priv, struct page_pool **pools,
+				    struct edma_rx_buf **fresh, unsigned int nq, int ret)
+{
+	unsigned int qi;
+	u32 i;
+
+	/* The fresh buffers left over go back to the pools they came from first. */
+	for (qi = 0; qi < nq; qi++) {
+		if (!fresh[qi])
+			continue;
+		for (i = 0; i < priv->q[qi].rxfill_ring.count; i++)
+			if (fresh[qi][i].page)
+				page_pool_put_full_page(ret ? pools[qi] : priv->q[qi].page_pool,
+							fresh[qi][i].page, false);
+		kfree(fresh[qi]);
+	}
+	edma_page_pools_destroy(pools, nq);
+}
+
+/* New receive buffers, in place, while the NSS firmware keeps its rings: those share the
+ * engine, so the reset a reconfigure takes is out, but each host fill ring has a disable
+ * handshake of its own - the engine lets go of the descriptors it prefetched and says when
+ * it has - and a ring stopped that way can be pointed at other buffers slot by slot, its
+ * indices left alone. The descriptor ring is emptied first, as its entries name the old
+ * buffers (a few frames lost to an MTU change). Every buffer is in hand before anything is
+ * touched: a slot the engine will fetch must never name a buffer already freed.
+ */
+static int edma_rx_rebuffer(struct edma_priv *priv, int mtu)
+{
+	struct page_pool *pools[EDMA_MAX_QUEUES];
+	struct edma_rx_buf *fresh[EDMA_MAX_QUEUES] = {};
+	bool running = netif_running(priv->netdev);
+	unsigned int nq = priv->num_queues, qi;
+	u32 truesize = edma_rx_truesize(mtu);
+	struct edma_rxfill_desc *desc;
+	u32 val, prod, cons, done = 0, n = 0, i, k = 0;
+	int ret;
+
+	ret = edma_page_pools_create(priv, mtu, truesize, priv->rx_ring_size, pools, nq);
+	if (ret)
+		return ret;
+	for (qi = 0; qi < nq; qi++) {
+		struct edma_ring *rf = &priv->q[qi].rxfill_ring;
+
+		fresh[qi] = kcalloc(rf->count, sizeof(**fresh), GFP_KERNEL);
+		if (!fresh[qi]) {
+			ret = -ENOMEM;
+			goto out_fresh;
+		}
+		for (i = 0; i < rf->count; i++) {
+			struct edma_rx_buf *buf = &fresh[qi][i];
+			unsigned int off, size = truesize;
+
+			buf->page = page_pool_dev_alloc(pools[qi], &off, &size);
+			if (!buf->page) {
+				ret = -ENOMEM;
+				goto out_fresh;
+			}
+			buf->off = off;
+			buf->dma = page_pool_get_dma_addr(buf->page) + off;
+		}
+	}
+
+	if (running)
+		for (qi = 0; qi < nq; qi++) {
+			edma_rx_irq_mask(&priv->q[qi]);
+			napi_disable(&priv->q[qi].napi);
+		}
+
+	for (qi = 0; qi < nq; qi++) {
+		struct edma_queue *q = &priv->q[qi];
+		struct edma_ring *rf = &q->rxfill_ring, *rd = &q->rxdesc_ring;
+
+		regmap_clear_bits(priv->regmap, EDMA_REG_RXDESC_CTRL(q->rxdesc),
+				  EDMA_RXDESC_RX_EN);
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_RING_EN(q->rxfill), 0);
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_DISABLE(q->rxfill),
+			     EDMA_RXFILL_RING_DISABLE);
+		if (regmap_read_poll_timeout(priv->regmap,
+					     EDMA_REG_RXFILL_DISABLE_DONE(q->rxfill),
+					     done, done & EDMA_RXFILL_RING_DISABLE_DONE,
+					     10, 10000))
+			netdev_warn(priv->netdev, "fill ring %u: no disable-done in 10 ms\n",
+				    q->rxfill);
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_DISABLE(q->rxfill), 0);
+
+		/* The frames the engine completed are dropped: the ring reads empty. Their
+		 * buffers are still in the shadow array and go back with the rest below.
+		 */
+		regmap_read(priv->regmap, EDMA_REG_RXDESC_PROD_IDX(q->rxdesc), &val);
+		prod = val & EDMA_RXDESC_PROD_IDX_MASK;
+		k += (prod - q->rxdesc_cons) & (rd->count - 1);
+		q->rxdesc_cons = prod;
+		regmap_write(priv->regmap, EDMA_REG_RXDESC_CONS_IDX(q->rxdesc), prod);
+
+		/* Every buffer still on the fill ring is ours again: the ones it fetched and
+		 * let go of with the handshake, the ones it completed, and the ones it had
+		 * not reached. The slots of the last, the consumer up to the producer, get
+		 * the new buffers; the rest wait for the refill.
+		 */
+		for (i = 0; i < rf->count; i++) {
+			if (!rf->rx_store[i].page)
+				continue;
+			page_pool_put_full_page(q->page_pool, rf->rx_store[i].page, false);
+			rf->rx_store[i].page = NULL;
+		}
+	}
+
+	edma_page_pools_swap(priv, pools);
+	priv->rx_truesize = truesize;
+	priv->rx_buffer_size = edma_rx_buffer_size(truesize);
+	priv->rx_frame_len = edma_rx_frame_len(mtu);
+
+	for (qi = 0; qi < nq; qi++) {
+		struct edma_queue *q = &priv->q[qi];
+		struct edma_ring *rf = &q->rxfill_ring;
+
+		prod = q->rxfill_prod & (rf->count - 1);
+		regmap_read(priv->regmap, EDMA_REG_RXFILL_CONS_IDX(q->rxfill), &val);
+		cons = val & EDMA_RXFILL_CONS_IDX_MASK & (rf->count - 1);
+		/* The engine hands buffers back in the order of the fill ring, from here. */
+		q->rx_slot = cons;
+		for (i = cons; i != prod; i = (i + 1) % rf->count, n++) {
+			rf->rx_store[i] = fresh[qi][i];
+			fresh[qi][i].page = NULL;
+			desc = EDMA_RXFILL_DESC(rf, i);
+			desc->buffer_addr = cpu_to_le32(rf->rx_store[i].dma + NET_SKB_PAD);
+			desc->word1 = cpu_to_le32(priv->rx_buffer_size &
+						  EDMA_RXFILL_BUF_SIZE_MASK);
+		}
+	}
+	wmb();
+	for (qi = 0; qi < nq; qi++) {
+		struct edma_queue *q = &priv->q[qi];
+
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_RING_EN(q->rxfill),
+			     EDMA_RXFILL_RING_EN);
+		regmap_set_bits(priv->regmap, EDMA_REG_RXDESC_CTRL(q->rxdesc),
+				EDMA_RXDESC_RX_EN);
+	}
+	edma_rx_rebuffer_finish(priv, pools, fresh, nq, 0);
+	if (running)
+		for (qi = 0; qi < nq; qi++) {
+			napi_enable(&priv->q[qi].napi);
+			edma_rx_irq_unmask(&priv->q[qi]);
+		}
+	priv->netdev->stats.rx_dropped += k;
+	netdev_info(priv->netdev,
+		    "receive buffers rebuilt in place for MTU %d (%u slots, %u frames dropped), the NSS rings untouched\n",
+		    mtu, n, k);
+	return 0;
+
+out_fresh:
+	if (running)
+		for (qi = 0; qi < nq; qi++) {
+			edma_rx_irq_mask(&priv->q[qi]);
+			napi_disable(&priv->q[qi].napi);
+		}
+	edma_rx_rebuffer_finish(priv, pools, fresh, nq, ret);
+	if (running)
+		for (qi = 0; qi < nq; qi++) {
+			napi_enable(&priv->q[qi].napi);
+			edma_rx_irq_unmask(&priv->q[qi]);
+		}
+	return ret;
+}
+
+static int edma_reconfigure(struct edma_priv *priv, int mtu, unsigned int nq,
+			    u16 tx_size, u16 rx_size)
+{
+	int ret;
+
+	mutex_lock(&edma_nss_lock);
+	/* A reconfigure resets the whole EDMA, the NSS firmware's rings with it. A
+	 * change of the receive buffer size alone can be done without it.
+	 */
+	if (!priv->nss_reserved) {
+		ret = __edma_reconfigure(priv, mtu, nq, tx_size, rx_size);
+	} else if (nq == priv->num_queues && tx_size == priv->tx_ring_size &&
+		   rx_size == priv->rx_ring_size) {
+		ret = edma_rx_frame_len(mtu) == priv->rx_frame_len ? 0 :
+		      edma_rx_rebuffer(priv, mtu);
+	} else {
+		netdev_warn(priv->netdev,
+			    "the NSS owns EDMA rings: not resetting the EDMA under it (disarm the offload first)\n");
+		ret = -EBUSY;
+	}
+	mutex_unlock(&edma_nss_lock);
+
+	return ret;
+}
+
+static void edma_qid2rid_one(struct edma_priv *priv, unsigned int qid,
+			     unsigned int ring)
+{
+	regmap_update_bits(priv->regmap, EDMA_QID2RID_TABLE_MEM(qid / 8),
+			   EDMA_QID2RID_RING_MASK << ((qid % 8) * 4),
+			   (ring & EDMA_QID2RID_RING_MASK) << ((qid % 8) * 4));
+}
+
+int qca_edma_nss_reserve(const struct qca_edma_nss_rings *rings)
+{
+	struct edma_priv *priv;
+	const struct edma_soc_data *soc;
+	unsigned int i;
+	int ret = 0;
+
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_priv;
+	if (!priv) {
+		ret = -ENODEV;
+		goto out;
+	}
+	soc = priv->soc;
+	/* Only rings that exist (the SoC has fewer TXCMPL rings than TXDESC
+	 * ones: a TXCMPL "ring" past the last lands in the TX interrupt block),
+	 * and none this driver runs itself.
+	 */
+	if ((rings->txdesc & ~GENMASK(soc->txdesc_ring, 0)) ||
+	    (rings->txcmpl & ~GENMASK(soc->txcmpl_ring, 0)) ||
+	    (rings->rxdesc & ~GENMASK(soc->rxdesc_ring, 0)) ||
+	    (rings->rxfill & ~GENMASK(soc->rxfill_ring, 0))) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < priv->max_queues; i++) {
+		const struct edma_queue *q = &priv->q[i];
+
+		if ((rings->txdesc & BIT(q->txdesc)) ||
+		    (rings->txcmpl & BIT(q->txcmpl)) ||
+		    (rings->rxdesc & BIT(q->rxdesc)) ||
+		    (rings->rxfill & BIT(q->rxfill))) {
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+	/* Additive: the rigs stage their rings in separate loads, and the set
+	 * is held until the firmware stops driving any of them.
+	 */
+	priv->nss.txdesc |= rings->txdesc;
+	priv->nss.txcmpl |= rings->txcmpl;
+	priv->nss.rxdesc |= rings->rxdesc;
+	priv->nss.rxfill |= rings->rxfill;
+	priv->nss_reserved = true;
+	netdev_info(priv->netdev,
+		    "NSS holds EDMA rings: tx %#x txcmpl %#x rx %#x rxfill %#x\n",
+		    priv->nss.txdesc, priv->nss.txcmpl, priv->nss.rxdesc,
+		    priv->nss.rxfill);
+out:
+	mutex_unlock(&edma_nss_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_reserve);
+
+void qca_edma_nss_unreserve(const struct qca_edma_nss_rings *rings)
+{
+	struct edma_priv *priv;
+
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_priv;
+	if (priv && priv->nss_reserved) {
+		priv->nss.txdesc &= ~rings->txdesc;
+		priv->nss.txcmpl &= ~rings->txcmpl;
+		priv->nss.rxdesc &= ~rings->rxdesc;
+		priv->nss.rxfill &= ~rings->rxfill;
+		if (!priv->nss.txdesc && !priv->nss.txcmpl && !priv->nss.rxdesc &&
+		    !priv->nss.rxfill)
+			priv->nss_reserved = false;
+		netdev_info(priv->netdev,
+			    "NSS gave back EDMA rings: holds tx %#x txcmpl %#x rx %#x rxfill %#x\n",
+			    priv->nss.txdesc, priv->nss.txcmpl, priv->nss.rxdesc,
+			    priv->nss.rxfill);
+	}
+	mutex_unlock(&edma_nss_lock);
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_unreserve);
+
+void qca_edma_nss_release(void)
+{
+	struct edma_priv *priv;
+	unsigned int qid;
+
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_priv;
+	if (priv && priv->nss_reserved) {
+		/* one anonymous holder: say what goes, every rig's rings at once */
+		netdev_dbg(priv->netdev,
+			   "NSS release: dropping tx %#x txcmpl %#x rx %#x rxfill %#x, steered queues %*pbl\n",
+			   priv->nss.txdesc, priv->nss.txcmpl, priv->nss.rxdesc,
+			   priv->nss.rxfill, EDMA_QID2RID_DEPTH * 8, priv->nss_steered);
+		for_each_set_bit(qid, priv->nss_steered, EDMA_QID2RID_DEPTH * 8)
+			edma_qid2rid_one(priv, qid, edma_qid_host_ring(priv, qid));
+		bitmap_zero(priv->nss_steered, EDMA_QID2RID_DEPTH * 8);
+		memset(&priv->nss, 0, sizeof(priv->nss));
+		priv->nss_reserved = false;
+		netdev_info(priv->netdev, "NSS released its EDMA rings\n");
+	}
+	mutex_unlock(&edma_nss_lock);
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_release);
+
+int qca_edma_nss_steer(unsigned int qid, unsigned int rxdesc_ring)
+{
+	struct edma_priv *priv;
+	int ret = 0;
+
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_priv;
+	if (!priv || !priv->nss_reserved) {
+		ret = -ENODEV;
+		goto out;
+	}
+	/* Only to a ring the NSS holds: a queue aimed at a ring nobody enabled
+	 * wedges the whole EDMA RX dequeue on its first frame.
+	 */
+	if (qid >= EDMA_QID2RID_DEPTH * 8 || rxdesc_ring >= 32 ||
+	    !(priv->nss.rxdesc & BIT(rxdesc_ring))) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* The ring's own flow control, which qca_edma never needed for the
+	 * ring it reaps itself: without XOFF/XON the PPE keeps dequeuing into a
+	 * full ring and a steered flow above ~40 Mbit/s wedged the queue->ring
+	 * dequeue on 6.12 (q8 pending frozen, its dequeue counter stopped). The
+	 * thresholds are qca-nss-dp's.
+	 */
+	regmap_write(priv->regmap, EDMA_REG_RXDESC_FC_THRE(rxdesc_ring),
+		     FIELD_PREP(EDMA_RXDESC_FC_XOFF, 32) |
+		     FIELD_PREP(EDMA_RXDESC_FC_XON, 64));
+	edma_qid2rid_one(priv, qid, rxdesc_ring);
+	set_bit(qid, priv->nss_steered);
+out:
+	mutex_unlock(&edma_nss_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_steer);
+
+void qca_edma_nss_unsteer(unsigned int qid)
+{
+	struct edma_priv *priv;
+
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_priv;
+	if (priv && qid < EDMA_QID2RID_DEPTH * 8 &&
+	    test_and_clear_bit(qid, priv->nss_steered))
+		edma_qid2rid_one(priv, qid, edma_qid_host_ring(priv, qid));
+	mutex_unlock(&edma_nss_lock);
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_unsteer);
+
+/* The rings below must be reserved: the NSS calls run on rings this driver
+ * leaves alone. Called with edma_nss_lock held.
+ */
+static struct edma_priv *edma_nss_rings_held(const struct qca_edma_nss_rings *r)
+{
+	struct edma_priv *priv = edma_nss_priv;
+
+	if (!priv || (r->txdesc & ~priv->nss.txdesc) ||
+	    (r->txcmpl & ~priv->nss.txcmpl) || (r->rxdesc & ~priv->nss.rxdesc) ||
+	    (r->rxfill & ~priv->nss.rxfill))
+		return NULL;
+	return priv;
+}
+
+phys_addr_t qca_edma_nss_base(void)
+{
+	struct edma_priv *priv;
+	phys_addr_t pa;
+
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_priv;
+	pa = priv ? priv->base_pa : 0;
+	mutex_unlock(&edma_nss_lock);
+	return pa;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_base);
+
+int qca_edma_nss_rxfill_cons(unsigned int rxfill, u32 *cons)
+{
+	const struct qca_edma_nss_rings r = { .rxfill = BIT(rxfill) };
+	struct edma_priv *priv;
+	int ret = -EINVAL;
+
+	if (rxfill >= 32)
+		return -EINVAL;
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_rings_held(&r);
+	if (priv)
+		ret = regmap_read(priv->regmap, EDMA_REG_RXFILL_CONS_IDX(rxfill), cons);
+	mutex_unlock(&edma_nss_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_rxfill_cons);
+
+/* Event-wake experiment: let an NSS-held RXDESC ring raise its packet interrupt (masked
+ * for every ring at init, line 42 above; the host requests no IRQ for these rings, so the
+ * GIC side just latches) to see whether the line reaches the NSS core's int_stat banks
+ * (the fw's intseen diag). INT_CTRL as the host rings use (0x2).
+ */
+int qca_edma_nss_rxdesc_irq(unsigned int rxdesc, bool on)
+{
+	const struct qca_edma_nss_rings r = { .rxdesc = BIT(rxdesc) };
+	struct edma_priv *priv;
+	int ret = -EINVAL;
+
+	if (rxdesc >= 32)
+		return -EINVAL;
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_rings_held(&r);
+	if (priv) {
+		regmap_write(priv->regmap, EDMA_REG_RX_INT_CTRL(rxdesc), on ? 0x2 : 0);
+		ret = regmap_write(priv->regmap, EDMA_REG_RXDESC_INT_MASK(rxdesc),
+				   on ? EDMA_RXDESC_INT_MASK_PKT_INT : 0);
+	}
+	mutex_unlock(&edma_nss_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_rxdesc_irq);
+
+int qca_edma_nss_rxdesc_irq_state(unsigned int rxdesc, u32 *mask, u32 *stat, u32 *ctrl)
+{
+	const struct qca_edma_nss_rings r = { .rxdesc = BIT(rxdesc) };
+	struct edma_priv *priv;
+	int ret = -EINVAL;
+
+	if (rxdesc >= 32)
+		return -EINVAL;
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_rings_held(&r);
+	if (priv) {
+		regmap_read(priv->regmap, EDMA_REG_RXDESC_INT_MASK(rxdesc), mask);
+		regmap_read(priv->regmap, EDMA_REG_RXDESC_INT_STAT(rxdesc), stat);
+		ret = regmap_read(priv->regmap, EDMA_REG_RX_INT_CTRL(rxdesc), ctrl);
+	}
+	mutex_unlock(&edma_nss_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_rxdesc_irq_state);
+
+int qca_edma_nss_rx_start(const struct qca_edma_nss_rx *rx)
+{
+	const struct qca_edma_nss_rings r = {
+		.rxdesc = rx->rxdesc < 32 ? BIT(rx->rxdesc) : 0,
+		.rxfill = rx->rxfill < 32 ? BIT(rx->rxfill) : 0,
+	};
+	unsigned int map = rx->rxdesc <= 9 ? EDMA_REG_RXDESC2FILL_MAP_0 :
+					     EDMA_REG_RXDESC2FILL_MAP_1;
+	unsigned int shift = (rx->rxdesc % 10) * 3;
+	unsigned int prod = 0;
+	struct edma_priv *priv;
+	struct regmap *rm;
+
+	if (!r.rxdesc || !r.rxfill || !is_power_of_2(rx->nent) ||
+	    rx->nent > EDMA_RXDESC_RING_SIZE_MASK ||
+	    rx->pl_off > EDMA_RXDESC_PL_OFFSET_MASK || rx->rxfill > 7 ||
+	    rx->fc_xoff > rx->fc_xon || rx->fc_xon >= rx->nent ||
+	    rx->fc_xon > FIELD_MAX(EDMA_RXFILL_FC_XON))
+		return -EINVAL;
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_rings_held(&r);
+	if (!priv) {
+		mutex_unlock(&edma_nss_lock);
+		return -EINVAL;
+	}
+	rm = priv->regmap;
+	/* the fill ring first, primed to its producer: the EDMA's own fetch
+	 * index (the consumer) persists across a stop, so the caller's prefill
+	 * continues from it and only the producer is written
+	 */
+	regmap_write(rm, EDMA_REG_RXFILL_BA(rx->rxfill), rx->fill_pa);
+	regmap_write(rm, EDMA_REG_RXFILL_RING_SIZE(rx->rxfill), rx->nent);
+	/* written every start: a re-arm with the flow control off clears the last run's */
+	regmap_write(rm, EDMA_REG_RXFILL_FC_THRE(rx->rxfill),
+		     FIELD_PREP(EDMA_RXFILL_FC_XOFF, rx->fc_xoff) |
+		     FIELD_PREP(EDMA_RXFILL_FC_XON, rx->fc_xon));
+	regmap_write(rm, EDMA_REG_RXFILL_PROD_IDX(rx->rxfill),
+		     rx->fill_prod & (rx->nent - 1));
+	regmap_write(rm, EDMA_REG_RXFILL_RING_EN(rx->rxfill), EDMA_RXFILL_RING_EN);
+	regmap_write(rm, EDMA_REG_RXDESC_BA(rx->rxdesc), rx->desc_pa);
+	regmap_write(rm, EDMA_REG_RXDESC_RING_SIZE(rx->rxdesc),
+		     rx->nent | (rx->pl_off << EDMA_RXDESC_PL_OFFSET_SHIFT));
+	/* the RX ring's producer is the EDMA's and survives a stop (only a reset clears it; a
+	 * write here would not): the ring starts empty at it, and the caller reads it back
+	 * (qca_edma_nss_ring_state) to seed its consumer there
+	 */
+	regmap_read(rm, EDMA_REG_RXDESC_PROD_IDX(rx->rxdesc), &prod);
+	regmap_write(rm, EDMA_REG_RXDESC_CONS_IDX(rx->rxdesc), prod & (rx->nent - 1));
+	regmap_write(rm, EDMA_REG_RX_MOD_TIMER(rx->rxdesc), rx->mod_timer & 0xffff);
+	regmap_write(rm, EDMA_REG_RX_INT_CTRL(rx->rxdesc), 0x2);	/* as our own ring's */
+	regmap_update_bits(rm, map, 0x7 << shift, rx->rxfill << shift);
+	regmap_set_bits(rm, EDMA_REG_RXDESC_CTRL(rx->rxdesc), EDMA_RXDESC_RX_EN);
+	mutex_unlock(&edma_nss_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_rx_start);
+
+void qca_edma_nss_rx_stop(unsigned int rxdesc, unsigned int rxfill)
+{
+	const struct qca_edma_nss_rings r = {
+		.rxdesc = rxdesc < 32 ? BIT(rxdesc) : 0,
+		.rxfill = rxfill < 32 ? BIT(rxfill) : 0,
+	};
+	struct edma_priv *priv;
+
+	mutex_lock(&edma_nss_lock);
+	priv = r.rxdesc && r.rxfill ? edma_nss_rings_held(&r) : NULL;
+	if (priv) {
+		unsigned int done = 0;
+
+		regmap_clear_bits(priv->regmap, EDMA_REG_RXDESC_CTRL(rxdesc),
+				  EDMA_RXDESC_RX_EN);
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_RING_EN(rxfill), 0);
+		/*
+		 * the disable handshake, not just the enable bit: the fill engine keeps
+		 * descriptors it prefetched, and a ring started again later would DMA into
+		 * the buffers they name -- a pool its owner may have freed meanwhile
+		 */
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_DISABLE(rxfill),
+			     EDMA_RXFILL_RING_DISABLE);
+		if (regmap_read_poll_timeout(priv->regmap, EDMA_REG_RXFILL_DISABLE_DONE(rxfill),
+					     done, done & EDMA_RXFILL_RING_DISABLE_DONE,
+					     10, 10000))
+			dev_warn(&priv->pdev->dev, "NSS fill ring %u: no disable-done in 10 ms\n", rxfill);
+		regmap_write(priv->regmap, EDMA_REG_RXFILL_DISABLE(rxfill), 0);
+	}
+	mutex_unlock(&edma_nss_lock);
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_rx_stop);
+
+int qca_edma_nss_tx_start(const struct qca_edma_nss_tx *tx,
+			  struct qca_edma_nss_tx_regs *regs)
+{
+	const struct qca_edma_nss_rings r = {
+		.txdesc = tx->ring < 32 ? BIT(tx->ring) : 0,
+		.txcmpl = tx->ring < 32 ? BIT(tx->ring) : 0,
+	};
+	unsigned int shift = (tx->ring % 10) * 3;
+	struct edma_priv *priv;
+	struct regmap *rm;
+	u32 base, cons, prod;
+
+	if (!r.txdesc || !is_power_of_2(tx->nent) ||
+	    tx->nent > EDMA_TXDESC_RING_SIZE_MASK)
+		return -EINVAL;
+	mutex_lock(&edma_nss_lock);
+	priv = edma_nss_rings_held(&r);
+	/* the completion ring is the same index: it must exist too (the reserve
+	 * bounds it, this keeps the register writes below honest on their own)
+	 */
+	if (!priv || tx->ring > priv->soc->txcmpl_ring) {
+		mutex_unlock(&edma_nss_lock);
+		return -EINVAL;
+	}
+	rm = priv->regmap;
+	base = priv->soc->txcmpl_base;
+	regmap_write(rm, EDMA_REG_TXCMPL_BA(base, tx->ring), tx->cmpl_pa);
+	regmap_write(rm, EDMA_REG_TXCMPL_RING_SIZE(base, tx->ring), tx->nent);
+	regmap_write(rm, EDMA_REG_TXCMPL_CTRL(base, tx->ring), 0);
+	regmap_write(rm, EDMA_REG_TXDESC_BA(tx->ring), tx->desc_pa);
+	regmap_write(rm, EDMA_REG_TXDESC_RING_SIZE(tx->ring), tx->nent);
+	/* the consumer persists across a stop: the ring restarts empty there */
+	regmap_read(rm, EDMA_REG_TXDESC_CONS_IDX(tx->ring), &cons);
+	cons &= tx->nent - 1;
+	regmap_write(rm, EDMA_REG_TXDESC_PROD_IDX(tx->ring), cons);
+	/* and so does the completion producer: what is left between CONS and PROD is the last run's */
+	regmap_read(rm, EDMA_REG_TXCMPL_PROD_IDX(base, tx->ring), &prod);
+	regmap_write(rm, EDMA_REG_TXCMPL_CONS_IDX(base, tx->ring), prod & EDMA_TXCMPL_PROD_IDX_MASK);
+	regmap_update_bits(rm, EDMA_REG_TXDESC2CMPL_MAP(tx->ring / 10),
+			   0x7 << shift, (tx->ring & 0x7) << shift);
+	regmap_set_bits(rm, EDMA_REG_TXDESC_CTRL(tx->ring), EDMA_TXDESC_TX_EN);
+	regs->start = cons;
+	regs->desc_prod_pa = priv->base_pa + EDMA_REG_TXDESC_PROD_IDX(tx->ring);
+	regs->cmpl_prod_pa = priv->base_pa + EDMA_REG_TXCMPL_PROD_IDX(base, tx->ring);
+	regs->cmpl_cons_pa = priv->base_pa + EDMA_REG_TXCMPL_CONS_IDX(base, tx->ring);
+	mutex_unlock(&edma_nss_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_tx_start);
+
+/* Lock-free: the lane watchdog samples it from its timer. edma_nss_priv only
+ * changes at this driver's probe and remove; a reserved ring's registers are
+ * the NSS's while it runs.
+ */
+int qca_edma_nss_ring_state(enum qca_edma_nss_ring_type type, unsigned int ring,
+			    struct qca_edma_nss_ring_state *st)
+{
+	struct edma_priv *priv = READ_ONCE(edma_nss_priv);
+	struct regmap *rm;
+	u32 base;
+
+	if (!priv || ring >= 32)
+		return -ENODEV;
+	rm = priv->regmap;
+	memset(st, 0, sizeof(*st));
+	switch (type) {
+	case QCA_EDMA_NSS_RXDESC:
+		regmap_read(rm, EDMA_REG_RXDESC_BA(ring), &st->base);
+		regmap_read(rm, EDMA_REG_RXDESC_PROD_IDX(ring), &st->prod);
+		regmap_read(rm, EDMA_REG_RXDESC_CONS_IDX(ring), &st->cons);
+		regmap_read(rm, EDMA_REG_RXDESC_CTRL(ring), &st->en);
+		st->prod &= EDMA_RXDESC_PROD_IDX_MASK;
+		st->cons &= EDMA_RXDESC_CONS_IDX_MASK;
+		st->en &= EDMA_RXDESC_RX_EN;
+		break;
+	case QCA_EDMA_NSS_RXFILL:
+		regmap_read(rm, EDMA_REG_RXFILL_BA(ring), &st->base);
+		regmap_read(rm, EDMA_REG_RXFILL_PROD_IDX(ring), &st->prod);
+		regmap_read(rm, EDMA_REG_RXFILL_CONS_IDX(ring), &st->cons);
+		regmap_read(rm, EDMA_REG_RXFILL_RING_EN(ring), &st->en);
+		st->prod &= 0xffff;
+		st->cons &= 0xffff;
+		st->en &= EDMA_RXFILL_RING_EN;
+		break;
+	case QCA_EDMA_NSS_TXDESC:
+		regmap_read(rm, EDMA_REG_TXDESC_BA(ring), &st->base);
+		regmap_read(rm, EDMA_REG_TXDESC_PROD_IDX(ring), &st->prod);
+		regmap_read(rm, EDMA_REG_TXDESC_CONS_IDX(ring), &st->cons);
+		regmap_read(rm, EDMA_REG_TXDESC_CTRL(ring), &st->en);
+		st->prod &= EDMA_TXDESC_PROD_IDX_MASK;
+		st->cons &= EDMA_TXDESC_CONS_IDX_MASK;
+		st->en &= EDMA_TXDESC_TX_EN;
+		break;
+	case QCA_EDMA_NSS_TXCMPL:
+		base = priv->soc->txcmpl_base;
+		regmap_read(rm, EDMA_REG_TXCMPL_BA(base, ring), &st->base);
+		regmap_read(rm, EDMA_REG_TXCMPL_PROD_IDX(base, ring), &st->prod);
+		regmap_read(rm, EDMA_REG_TXCMPL_CONS_IDX(base, ring), &st->cons);
+		st->prod &= 0xffff;
+		st->cons &= 0xffff;
+		st->en = 1;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_ring_state);
+
+/* The PPE queue's ring, read back (QID2RID). */
+int qca_edma_nss_queue_ring(unsigned int qid)
+{
+	struct edma_priv *priv = READ_ONCE(edma_nss_priv);
+	u32 v;
+
+	if (!priv || qid >= EDMA_QID2RID_DEPTH * 8)
+		return -ENODEV;
+	regmap_read(priv->regmap, EDMA_QID2RID_TABLE_MEM(qid / 8), &v);
+	return (v >> ((qid % 8) * 4)) & EDMA_QID2RID_RING_MASK;
+}
+EXPORT_SYMBOL_GPL(qca_edma_nss_queue_ring);
 
 static int edma_ndo_change_mtu(struct net_device *netdev, int new_mtu)
 {
@@ -4654,6 +5336,7 @@ static int edma_probe(struct platform_device *pdev)
 	struct net_device *netdev;
 	struct edma_priv *priv;
 	struct regmap *regmap;
+	struct resource *res;
 	void __iomem *base;
 	unsigned int i, nq;
 	int ret, nirq, num_clks;
@@ -4666,7 +5349,7 @@ static int edma_probe(struct platform_device *pdev)
 	if (IS_ERR(rst))
 		return PTR_ERR(rst);
 
-	base = devm_platform_ioremap_resource(pdev, 0);
+	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(base))
 		return dev_err_probe(dev, PTR_ERR(base), "failed to ioremap resource");
 
@@ -4696,6 +5379,7 @@ static int edma_probe(struct platform_device *pdev)
 	priv = netdev_priv(netdev);
 	priv->regmap = regmap;
 	priv->base = base;
+	priv->base_pa = res->start;
 	priv->rst = rst;
 	priv->pdev = pdev;
 	priv->soc = device_get_match_data(dev);
@@ -4796,6 +5480,10 @@ static int edma_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, priv);
 
+	mutex_lock(&edma_nss_lock);
+	edma_nss_priv = priv;
+	mutex_unlock(&edma_nss_lock);
+
 	return 0;
 
 err_irq:
@@ -4817,6 +5505,10 @@ static void edma_remove(struct platform_device *pdev)
 	struct edma_priv *priv = platform_get_drvdata(pdev);
 	struct page_pool *pools[EDMA_MAX_QUEUES];
 	unsigned int i;
+
+	mutex_lock(&edma_nss_lock);
+	edma_nss_priv = NULL;
+	mutex_unlock(&edma_nss_lock);
 
 	unregister_netdev(priv->netdev);
 	for (i = 0; i < priv->max_queues; i++) {

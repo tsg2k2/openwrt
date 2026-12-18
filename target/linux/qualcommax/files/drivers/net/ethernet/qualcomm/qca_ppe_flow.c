@@ -287,6 +287,7 @@ static const char * const ppe_flow_reject_name[] = {
 	[PPE_REJECT_L2]			= "no_egress_l2_header",
 	[PPE_REJECT_EGRESS_PORT]	= "egress_not_switch_port",
 	[PPE_REJECT_VP_EGRESS]		= "vp_ingress_to_cpu_egress",
+	[PPE_REJECT_HAIRPIN]		= "egress_is_ingress",
 	[PPE_REJECT_NAT_BOTH]		= "snat_and_dnat",
 	[PPE_REJECT_NAT_IPV6]		= "ipv6_nat",
 	[PPE_REJECT_RESOURCE]		= "table_full",
@@ -326,6 +327,8 @@ static int ppe_offload_show(struct seq_file *s, void *data)
 		   priv->flow_sparse_promoted);
 	seq_printf(s, "%-24s %u\n", "sparse_demoted",
 		   priv->flow_sparse_demoted);
+	seq_printf(s, "%-24s %u\n", "fp_partner", priv->fp_partner);
+	seq_printf(s, "%-24s %u\n", "fp_set_full", priv->fp_set_full);
 	seq_printf(s, "%-24s %u\n", "live_entries",
 		   atomic_read(&priv->flow_table.nelems));
 	for (i = 0; i < PPE_REJECT_MAX; i++)

@@ -427,6 +427,69 @@ static int ppe_acl_show(struct seq_file *s, void *data)
 DEFINE_SHOW_ATTRIBUTE(ppe_acl);
 DEFINE_SHOW_ATTRIBUTE(ppe_aqm);
 
+/* queue_ac: read = every unicast queue's admission word 0 that is not the
+ * default; write "<queue> static <ceiling>", "<queue> dyn <weight> <ceiling>"
+ * or "<queue> default".
+ */
+static int ppe_queue_ac_show(struct seq_file *m, void *v)
+{
+	struct qca_ppe_priv *priv = m->private;
+	u32 q, w0;
+
+	seq_puts(m, "queue w0 en force dyn weight ceiling\n");
+	for (q = 0; q < 300; q++) {
+		regmap_read(priv->regmap, PPE_QM_AC_UNI_W0(q), &w0);
+		if (!(w0 & PPE_AC_FORCE_AC_EN) && q != 8)
+			continue;
+		seq_printf(m, "%-5u %08x %u %u %u %u %u\n", q, w0, !!(w0 & PPE_AC_EN),
+			   !!(w0 & PPE_AC_FORCE_AC_EN), !!(w0 & PPE_AC_SHARED_DYNAMIC),
+			   (u32)FIELD_GET(PPE_AC_SHARED_WEIGHT, w0),
+			   (u32)FIELD_GET(PPE_AC_SHARED_CEILING, w0));
+	}
+	return 0;
+}
+
+static int ppe_queue_ac_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ppe_queue_ac_show, inode->i_private);
+}
+
+static ssize_t ppe_queue_ac_write(struct file *file, const char __user *ubuf,
+				  size_t len, loff_t *ppos)
+{
+	struct qca_ppe_priv *priv = ((struct seq_file *)file->private_data)->private;
+	char buf[64], kind[16];
+	u32 q, a = 0, b = 0;
+	int n;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	n = sscanf(buf, "%u %15s %u %u", &q, kind, &a, &b);
+	if (n < 2 || q >= 300)
+		return -EINVAL;
+	if (!strcmp(kind, "default"))
+		qca_ppe_queue_ac_set(priv, q, -1, 0, 0);
+	else if (!strcmp(kind, "static") && n >= 3)
+		qca_ppe_queue_ac_set(priv, q, 0, 4, a);
+	else if (!strcmp(kind, "dyn") && n >= 4)
+		qca_ppe_queue_ac_set(priv, q, 1, a, b);
+	else
+		return -EINVAL;
+	return len;
+}
+
+static const struct file_operations ppe_queue_ac_fops = {
+	.owner = THIS_MODULE,
+	.open = ppe_queue_ac_open,
+	.read = seq_read,
+	.write = ppe_queue_ac_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void ppe_debugfs_init(struct qca_ppe_priv *priv)
 {
 	priv->debugfs = debugfs_create_dir(dev_name(priv->ds.dev), NULL);
@@ -447,6 +510,8 @@ void ppe_debugfs_init(struct qca_ppe_priv *priv)
 	debugfs_create_file("egress", 0400, priv->debugfs, priv,
 			    &ppe_egress_fops);
 	debugfs_create_file("acl", 0400, priv->debugfs, priv, &ppe_acl_fops);
+	debugfs_create_file("queue_ac", 0600, priv->debugfs, priv,
+			    &ppe_queue_ac_fops);
 	debugfs_create_file("aqm", 0400, priv->debugfs, priv, &ppe_aqm_fops);
 }
 
