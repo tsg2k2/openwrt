@@ -5823,18 +5823,41 @@ static struct qca_ppe_priv *ppe_ft_priv;
  */
 #define PPE_L2_CLIENTS	64
 
+/* A MAC names a client only within its bridge, and frames of several bridges can cross one
+ * PPE port: a cascaded switch's ports share its conduit, and the CPU port carries whatever
+ * the host sends. A rule keyed on the MAC alone took them all. Silicon 2026-12-22, R10-19:
+ * with a MAC known on Wi-Fi in one bridge, none of the frames sent to it, or arriving for
+ * it, in another bridge got through; they went to the lane. So a rule also asks for the tag:
+ *   from a cascade, the VIDs its ports of this bridge tag their frames with (a VLAN-filtering
+ *   bridge: the entry's own VLAN);
+ *   from the CPU port, none: that is how the firmware injects a WiFi -> WiFi frame, and what
+ *   the host sends to a cascade is tagged.
+ * That is one more ACL entry per rule, so it is only asked for when a cascaded port in use is
+ * outside the bridge, or the bridge filters VLANs.
+ */
+#define PPE_L2_RUNS	4	/* ranges of cascade VIDs; a bridge needing more is not steered */
+#define PPE_L2_RULES	(3 * (1 + PPE_L2_RUNS))	/* a length-bounded set is three rules */
+
+struct ppe_l2_place {
+	u32 ports;			/* PPE ports of the bridge, frames as they are */
+	u32 casc;			/* PPE ports a cascaded switch's members come in on */
+	u16 mtu;
+	s8 ring;
+	bool tagged;			/* ask for the tag */
+	u8 nruns;
+	struct {
+		u16 lo, hi;
+	} run[PPE_L2_RUNS];
+};
+
 struct ppe_l2_client {
 	u8 mac[ETH_ALEN];
 	int ifindex;			/* the WiFi port the bridge learned it on; 0 = free */
 	struct net *net;		/* held while the slot is used */
-	struct ppe_acl_group *g;	/* the rule, while the steer is armed (with a length bound, the IPv4 one) */
-	struct ppe_acl_group *g6;	/* the IPv6 rule of a bounded set, else NULL */
-	struct ppe_acl_group *g0;	/* the non-IP rule of a bounded set (ARP, EAPOL), else NULL */
-	struct ppe_acl_group *gw;	/* WiFi -> WiFi: the same for frames injected at the CPU port */
-	struct ppe_acl_group *gw6;
-	struct ppe_acl_group *gw0;
-	u32 ports;
-	s8 ring;
+	u16 vid;			/* the VLAN of its fdb entry, 0 for none */
+	struct ppe_acl_group *g[PPE_L2_RULES];	/* the rules, while the steer is armed */
+	struct ppe_acl_group *gw[3];	/* WiFi -> WiFi: for frames injected at the CPU port */
+	struct ppe_l2_place at;		/* what the rules were written for */
 };
 
 struct ppe_l2_event {
@@ -5842,6 +5865,7 @@ struct ppe_l2_event {
 	struct qca_ppe_priv *priv;
 	struct net *net;
 	u8 mac[ETH_ALEN];
+	u16 vid;
 	int ifindex;
 	bool add;
 	bool wifi;
@@ -5869,36 +5893,58 @@ module_param(l2_ww, int, 0644);
 MODULE_PARM_DESC(l2_ww, "bridged WiFi->WiFi through the PPE at the CPU port: 0 off, 3 on (default; 1 and 2 are the dropped variants, kept for experiments)");
 MODULE_PARM_DESC(l2_dl, "steer bridged LAN->WiFi frames to the NSS downlink lane while wifi_dl is armed (default 1; a change applies at the next arm or the next fdb event)");
 
-/* The lane ring and the PPE ports a client of @ifindex is steered from. False when
- * its AP has no lane (unmapped, as for routed flows) or its bridge no PPE port.
- */
 struct ppe_l2_walk {
 	struct netdev_nested_priv data;	/* the walk hands this back; container_of finds us */
 	struct qca_ppe_priv *priv;
-	u32 ports;
+	struct net_device *br;
+	struct ppe_l2_place *at;
+	DECLARE_BITMAP(vids, VLAN_N_VID);	/* the cascade VIDs of the bridge's ports */
 };
 
-/* A bridge member that is, or cascades to, a PPE port of ours. Every lower is
- * visited: a member's own lowers return no port.
+/* A bridge member that is, or cascades to, a PPE port of ours. Every lower is visited, a
+ * cascaded member's conduit too: that is a port of ours, but not one of this bridge.
  */
 static int ppe_l2_port_of(struct net_device *lower, struct netdev_nested_priv *np)
 {
 	struct ppe_l2_walk *w = container_of(np, struct ppe_l2_walk, data);
-	int p = ppe_flow_port_by_cascade(w->priv, lower, NULL, NULL, NULL, false);
+	struct dsa_port *dp, *other;
+	u16 vid = 0;
+	int p;
 
-	if (p > QCA_PPE_CPU_PORT)
-		w->ports |= BIT(p);
+	if (netdev_uses_dsa(lower))
+		return 0;
+	p = ppe_flow_port_by_cascade(w->priv, lower, &vid, NULL, NULL, true);
+	if (p <= QCA_PPE_CPU_PORT)
+		return 0;
+	dp = dsa_port_from_netdev(lower);
+	if (dp->ds == &w->priv->ds) {
+		w->at->ports |= BIT(p);
+		return 0;
+	}
+	w->at->casc |= BIT(p);
+	if (vid)
+		__set_bit(vid, w->vids);
+	dsa_switch_for_each_user_port(other, dp->ds)
+		if (other->user && netif_running(other->user) &&
+		    dsa_port_bridge_dev_get(other) != w->br)
+			w->at->tagged = true;
 	return 0;
 }
 
-static bool ppe_l2_where(struct qca_ppe_priv *priv, const struct ppe_l2_client *c,
-			 s8 *ring, u32 *ports, u16 *mtu)
+/* The lane ring, the PPE ports and the tags a client of @ifindex is steered from. No
+ * MTU when its AP has no lane (unmapped, as for routed flows); no port when its bridge has
+ * none.
+ */
+static void ppe_l2_where(struct qca_ppe_priv *priv, const struct ppe_l2_client *c,
+			 struct ppe_l2_place *at)
 {
-	struct ppe_l2_walk walk;
+	static struct ppe_l2_walk walk;		/* under flow_lock */
 	struct net_device *vif, *br;
-	bool ok = false;
+	unsigned long lo, hi;
 	int r;
 
+	lockdep_assert_held(&priv->flow_lock);
+	memset(at, 0, sizeof(*at));	/* padding too: it is compared whole */
 	rcu_read_lock();
 	vif = dev_get_by_index_rcu(c->net, c->ifindex);
 	if (!vif || !vif->ieee80211_ptr)
@@ -5907,52 +5953,59 @@ static bool ppe_l2_where(struct qca_ppe_priv *priv, const struct ppe_l2_client *
 	if (!br || !netif_is_bridge_master(br))
 		goto out;
 	r = ppe_dl_lane(vif, c->mac);
-	if (r < 0 || r >= ppe_dl_rings) {
-		ppe_l2_unmapped++;
+	if (r < 0 || r >= ppe_dl_rings)
 		goto out;
-	}
+	at->ring = r;
+	at->mtu = vif->mtu;
 	walk.priv = priv;
-	walk.ports = 0;
+	walk.br = br;
+	walk.at = at;
+	bitmap_zero(walk.vids, VLAN_N_VID);
 	netdev_walk_all_lower_dev_rcu(br, ppe_l2_port_of, &walk.data);
-	*ports = walk.ports;
-	*ring = r;
-	*mtu = vif->mtu;
-	ok = *ports != 0;
+	if (br_vlan_enabled(br)) {
+		at->tagged = true;
+		bitmap_zero(walk.vids, VLAN_N_VID);
+		if (c->vid)
+			__set_bit(c->vid, walk.vids);
+	}
+	if (at->tagged && at->casc) {
+		for_each_set_bitrange(lo, hi, walk.vids, VLAN_N_VID) {
+			if (at->nruns == PPE_L2_RUNS) {
+				at->nruns = 0;
+				break;
+			}
+			at->run[at->nruns].lo = lo;
+			at->run[at->nruns++].hi = hi - 1;
+		}
+		if (!at->nruns)
+			at->casc = 0;	/* cannot be told apart: the host bridges them */
+	}
 out:
 	rcu_read_unlock();
-	return ok;
+}
+
+static void ppe_l2_rules_del(struct qca_ppe_priv *priv, struct ppe_acl_group **g, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (g[i])
+			ppe_acl_nss_dl_del(priv, g[i]);
+		g[i] = NULL;
+	}
 }
 
 static void ppe_l2_remove(struct qca_ppe_priv *priv, struct ppe_l2_client *c)
 {
-	if (c->g) {
-		ppe_acl_nss_dl_del(priv, c->g);
-		c->g = NULL;
-	}
-	if (c->g6) {
-		ppe_acl_nss_dl_del(priv, c->g6);
-		c->g6 = NULL;
-	}
-	if (c->g0) {
-		ppe_acl_nss_dl_del(priv, c->g0);
-		c->g0 = NULL;
-	}
-	if (c->gw6) {
-		ppe_acl_nss_dl_del(priv, c->gw6);
-		c->gw6 = NULL;
-	}
-	if (c->gw0) {
-		ppe_acl_nss_dl_del(priv, c->gw0);
-		c->gw0 = NULL;
-	}
-	if (c->gw) {
-		ppe_acl_nss_dl_del(priv, c->gw);
-		c->gw = NULL;
-		/* every WiFi -> WiFi pair to this client relied on that rule: without it the
-		 * PPE drops their frames at the CPU port
-		 */
+	bool ww = c->gw[0];
+
+	ppe_l2_rules_del(priv, c->g, ARRAY_SIZE(c->g));
+	ppe_l2_rules_del(priv, c->gw, ARRAY_SIZE(c->gw));
+	/* every WiFi -> WiFi pair to this client relied on that rule: without it the PPE drops
+	 * their frames at the CPU port
+	 */
+	if (ww)
 		ppe_l2p_drop_mac(priv, c->net, c->mac);
-	}
 }
 
 /* Does the WiFi client @mac have its CPU-port rule? A WiFi -> WiFi pair is armed only then. */
@@ -5963,79 +6016,86 @@ static bool ppe_l2_has_gw(const struct net *net, const u8 *mac)
 	for (i = 0; i < PPE_L2_CLIENTS; i++) {
 		const struct ppe_l2_client *c = &ppe_l2_clients[i];
 
-		if (c->ifindex && c->gw && c->net == net && ether_addr_equal(c->mac, mac))
+		if (c->ifindex && c->gw[0] && c->net == net && ether_addr_equal(c->mac, mac))
 			return true;
 	}
 	return false;
 }
 
+/* One steer: a single rule, or with a length bound three. IPv4 and IPv6 under the bound, and
+ * the non-IP frames (ARP, EAPOL) the bound does not apply to. Silicon 2026-10-13: with the
+ * first two alone a loaded station's ARP replies to another station were lost and every
+ * WiFi -> WiFi flow stalled when the neighbour entry was re-probed (~40 s in).
+ */
+static bool ppe_l2_rules_add(struct qca_ppe_priv *priv, const struct ppe_l2_client *c,
+			     struct ppe_acl_group **g, u32 ports, int redirect,
+			     const struct ppe_acl_tag *tag)
+{
+	static const u8 family[] = { 4, 6, 0 };
+	u16 l3_max = READ_ONCE(ppe_dl_len_check) ? c->at.mtu : 0;
+	int i;
+
+	for (i = 0; i < (l3_max ? ARRAY_SIZE(family) : 1); i++) {
+		g[i] = ppe_acl_nss_l2_add_mac(priv, c->mac, ports, PPE_DL_QID + c->at.ring,
+					      redirect, l3_max, family[i], tag);
+		if (IS_ERR(g[i])) {
+			g[i] = NULL;
+			ppe_l2_acl_fail++;
+			ppe_l2_rules_del(priv, g, i);
+			return false;
+		}
+	}
+	return true;
+}
+
 static void ppe_l2_install(struct qca_ppe_priv *priv, struct ppe_l2_client *c)
 {
-	struct ppe_acl_group *g;
-	u32 ports;
-	u16 mtu, l3_max;
-	s8 ring;
+	struct ppe_acl_tag tag = { PPE_ACL_TAG_ANY };
+	struct ppe_l2_place at;
+	int i, n = 0;
 
 	lockdep_assert_held(&priv->flow_lock);
 	ppe_l2_remove(priv, c);
-	if (!READ_ONCE(l2_dl) || !ppe_dl_armed || !ppe_l2_where(priv, c, &ring, &ports, &mtu))
+	if (!READ_ONCE(l2_dl) || !ppe_dl_armed)
 		return;
-	l3_max = READ_ONCE(ppe_dl_len_check) ? mtu : 0;
-	g = ppe_acl_nss_l2_add_mac(priv, c->mac, ports, PPE_DL_QID + ring, 0, l3_max, 4);
-	if (IS_ERR(g)) {
-		ppe_l2_acl_fail++;
+	ppe_l2_where(priv, c, &at);
+	memcpy(&c->at, &at, sizeof(at));	/* also when it fails: no retry until it changes */
+	if (!at.mtu)
+		ppe_l2_unmapped++;
+	if (!at.ports && !at.casc)
 		return;
+	if (at.ports) {
+		if (!ppe_l2_rules_add(priv, c, &c->g[n], at.ports, 0, &tag))
+			goto fail;
+		n += 3;
 	}
-	c->g = g;
-	if (l3_max) {
-		/* A bounded set is three rules: IPv4 and IPv6 under the bound, and the
-		 * non-IP frames (ARP, EAPOL) the bound does not apply to. Silicon
-		 * 2026-10-13: with the first two alone a loaded station's ARP replies
-		 * to another station were lost and every WiFi -> WiFi flow stalled
-		 * when the neighbour entry was re-probed (~40 s in).
-		 */
-		g = ppe_acl_nss_l2_add_mac(priv, c->mac, ports, PPE_DL_QID + ring, 0, l3_max, 6);
-		if (IS_ERR(g)) {
-			ppe_l2_acl_fail++;
-			ppe_l2_remove(priv, c);
-			return;
+	for (i = 0; at.casc && i < (at.tagged ? at.nruns : 1); i++, n += 3) {
+		if (at.tagged) {
+			tag.match = PPE_ACL_TAG_VIDS;
+			tag.lo = at.run[i].lo;
+			tag.hi = at.run[i].hi;
 		}
-		c->g6 = g;
-		g = ppe_acl_nss_l2_add_mac(priv, c->mac, ports, PPE_DL_QID + ring, 0, l3_max, 0);
-		if (IS_ERR(g)) {
-			ppe_l2_acl_fail++;
-			ppe_l2_remove(priv, c);
-			return;
-		}
-		c->g0 = g;
+		if (!ppe_l2_rules_add(priv, c, &c->g[n], at.casc, 0, &tag))
+			goto fail;
 	}
 	if (READ_ONCE(l2_ww) > 0) {
-		g = ppe_acl_nss_l2_add_mac(priv, c->mac, BIT(QCA_PPE_CPU_PORT),
-					   PPE_DL_QID + ring, READ_ONCE(l2_ww), l3_max, 4);
-		if (IS_ERR(g)) {
-			ppe_l2_acl_fail++;
-		} else {
-			c->gw = g;
-			if (l3_max) {
-				g = ppe_acl_nss_l2_add_mac(priv, c->mac, BIT(QCA_PPE_CPU_PORT),
-							   PPE_DL_QID + ring, READ_ONCE(l2_ww),
-							   l3_max, 6);
-				if (IS_ERR(g))
-					ppe_l2_acl_fail++;
-				else
-					c->gw6 = g;
-				g = ppe_acl_nss_l2_add_mac(priv, c->mac, BIT(QCA_PPE_CPU_PORT),
-							   PPE_DL_QID + ring, READ_ONCE(l2_ww),
-							   l3_max, 0);
-				if (IS_ERR(g))
-					ppe_l2_acl_fail++;
-				else
-					c->gw0 = g;
-			}
-		}
+		tag.match = at.tagged ? PPE_ACL_TAG_NONE : PPE_ACL_TAG_ANY;
+		ppe_l2_rules_add(priv, c, c->gw, BIT(QCA_PPE_CPU_PORT), READ_ONCE(l2_ww), &tag);
 	}
-	c->ring = ring;
-	c->ports = ports;
+	return;
+fail:
+	ppe_l2_remove(priv, c);
+}
+
+/* A port that joined or left a bridge, came up or went down, changes what tells a client's
+ * bridge apart. No fdb event says so; ppe_l2p_age() asks.
+ */
+static bool ppe_l2_moved(struct qca_ppe_priv *priv, const struct ppe_l2_client *c)
+{
+	struct ppe_l2_place at;
+
+	ppe_l2_where(priv, c, &at);
+	return memcmp(&at, &c->at, sizeof(at));
 }
 
 /* Every known client's rule in (arm) or out (disarm). */
@@ -6093,7 +6153,7 @@ static void ppe_l2_work(struct work_struct *work)
 		 */
 		if (c)
 			ppe_l2p_drop_src(priv, ev->net, ev->mac);
-		if (c && c->ifindex == ev->ifindex)
+		if (c && c->ifindex == ev->ifindex && c->vid == ev->vid)
 			goto out;		/* nothing moved */
 		if (!c) {
 			if (!slot) {
@@ -6105,12 +6165,13 @@ static void ppe_l2_work(struct work_struct *work)
 			c->net = get_net(ev->net);
 		}
 		c->ifindex = ev->ifindex;
+		c->vid = ev->vid;
 		ppe_l2_install(priv, c);
 		/* a host now on WiFi is no wired destination any more: its uplink pairs would
 		 * send to the switch, which learned it on the CPU port and drops them
 		 */
 		ppe_l2p_drop_mac(priv, ev->net, ev->mac);
-	} else if (c && (!ev->wifi || c->ifindex == ev->ifindex)) {
+	} else if (c && (!ev->wifi || (c->ifindex == ev->ifindex && c->vid == ev->vid))) {
 		/* aged or deleted on its WiFi port, or now learned on a wired one */
 		ppe_l2_free(priv, c);
 	}
@@ -6136,7 +6197,7 @@ static void ppe_l2_remap_work(struct work_struct *work)
 	for (i = 0; ppe_dl_armed && i < PPE_L2_CLIENTS; i++) {
 		struct ppe_l2_client *c = &ppe_l2_clients[i];
 
-		if (c->ifindex && !c->g)
+		if (c->ifindex && !c->g[0])
 			ppe_l2_install(priv, c);
 	}
 	mutex_unlock(&priv->flow_lock);
@@ -6174,6 +6235,7 @@ static int ppe_l2_switchdev_event(struct notifier_block *nb,
 	ev->priv = priv;
 	ev->net = get_net(dev_net(dev));
 	ether_addr_copy(ev->mac, fdb->addr);
+	ev->vid = fdb->vid;
 	ev->ifindex = dev->ifindex;
 	ev->add = event == SWITCHDEV_FDB_ADD_TO_DEVICE;
 	ev->wifi = !!dev->ieee80211_ptr;
@@ -6191,7 +6253,7 @@ static int ppe_l2_stats_get(char *buf, const struct kernel_param *kp)
 
 	for (i = 0; i < PPE_L2_CLIENTS; i++) {
 		n += !!ppe_l2_clients[i].ifindex;
-		armed += !!ppe_l2_clients[i].g;
+		armed += !!ppe_l2_clients[i].g[0];
 	}
 	return sysfs_emit(buf, "clients=%d steered=%d full=%u acl_fail=%u unmapped=%u\n",
 			  n, armed, ppe_l2_full, ppe_l2_acl_fail, ppe_l2_unmapped);
@@ -6589,6 +6651,8 @@ static void ppe_l2p_age(struct work_struct *work)
 		rcu_read_unlock();
 		if (!known)
 			ppe_l2_free(priv, c);
+		else if (READ_ONCE(l2_dl) && ppe_dl_armed && ppe_l2_moved(priv, c))
+			ppe_l2_install(priv, c);
 	}
 	/* Every armed L3 flow's hit counter too: the read marks the flow's Wi-Fi client active
 	 * (nss-wifi), and this is the one place that reads it on a fixed cadence -- the
