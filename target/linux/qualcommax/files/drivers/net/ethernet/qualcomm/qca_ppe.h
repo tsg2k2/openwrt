@@ -1960,9 +1960,15 @@ extern ushort ppe_small_pkt_prio;
 
 void ppe_acl_init(struct qca_ppe_priv *priv);
 struct ppe_acl_group;
+/* The VLAN tag a bridged steer asks for: any or none, no tag, or a VID in a range */
+struct ppe_acl_tag {
+	enum { PPE_ACL_TAG_ANY, PPE_ACL_TAG_NONE, PPE_ACL_TAG_VIDS } match;
+	u16 lo, hi;
+};
 struct ppe_acl_group *ppe_acl_nss_l2_add_mac(struct qca_ppe_priv *priv,
 					     const u8 *mac, u32 ports, u8 qid,
-					     int redirect, u16 l3_max, int family);
+					     int redirect, u16 l3_max, int family,
+					     const struct ppe_acl_tag *tag);
 struct ppe_acl_group *ppe_acl_nss_dl_add_mac(struct qca_ppe_priv *priv,
 					     const u8 *mac, u32 ports, u8 qid,
 					     u16 l3_max, int family);

@@ -1790,13 +1790,17 @@ struct ppe_acl_group *ppe_acl_nss_dl_add_mac(struct qca_ppe_priv *priv,
 /* Requirement (l) experiment: the same queue action for a BRIDGED frame. A frame the
  * PPE does not route never reaches the post-routing stage, so this rule is matched at
  * ingress: frames from @ports whose destination is @mac go to queue @qid.
+ *
+ * A MAC is a client's only within its bridge, so @tag tells that bridge's frames from the
+ * others that cross the same port.
  */
 struct ppe_acl_group *ppe_acl_nss_l2_add_mac(struct qca_ppe_priv *priv,
 					     const u8 *mac, u32 ports, u8 qid,
-					     int redirect, u16 l3_max, int family)
+					     int redirect, u16 l3_max, int family,
+					     const struct ppe_acl_tag *tag)
 {
 	u32 act[PPE_ACL_ACTION_WORDS] = {};
-	struct ppe_acl_slice s[2];
+	struct ppe_acl_slice s[3];
 	int n;
 
 	act[3] = PPE_ACL_QID_EN | FIELD_PREP(PPE_ACL_QID, qid);
@@ -1814,6 +1818,23 @@ struct ppe_acl_group *ppe_acl_nss_l2_add_mac(struct qca_ppe_priv *priv,
 	/* Still above every tc filter: no marking rule is written for a bridged frame, and
 	 * one that took it off the lane would leave it with no flow for the host to send. */
 	n = ppe_acl_nss_slices(s, mac, l3_max, family, false);
+	if (tag->match != PPE_ACL_TAG_ANY) {
+		struct ppe_acl_slice *v = &s[n++];
+
+		memset(v, 0, sizeof(*v));
+		v->type = PPE_ACL_TYPE_VLAN;
+		v->mask[1] = PPE_ACL_CTAG_FMT;
+		if (tag->match == PPE_ACL_TAG_NONE) {
+			v->key[1] = FIELD_PREP(PPE_ACL_CTAG_FMT, PPE_ACL_TAG_UNTAGGED);
+		} else {
+			v->key[1] = FIELD_PREP(PPE_ACL_CTAG_FMT, PPE_ACL_TAG_TAGGED);
+			v->key[0] = FIELD_PREP(PPE_ACL_CVID, tag->lo);
+			/* a range's maximum takes the mask's place */
+			v->range = tag->lo != tag->hi;
+			v->mask[0] = v->range ? FIELD_PREP(PPE_ACL_CVID, tag->hi) :
+						PPE_ACL_CVID;
+		}
+	}
 	return ppe_acl_nss_group(priv, s, n, act, ports,
 				 FIELD_MAX(PPE_ACL_RULE_PRI));
 }
