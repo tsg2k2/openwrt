@@ -425,6 +425,101 @@ static int rtl930x_spi_check_chip_id(struct rtl930x_spi_priv *priv)
 	return 0;
 }
 
+/* STS alone flushes the unicast entries of every port and VID, static ones
+ * included. With bit 29 the switch keeps them and replaces their port instead.
+ */
+#define RTL930X_L2_TBL_FLUSH_CTRL	0x9404
+#define   RTL930X_L2_FLUSH_STS		BIT(30)
+#define RTL930X_TBL_L2_CTRL		0xb320
+#define   RTL930X_TBL_L2_EXEC		BIT(19)
+#define   RTL930X_TBL_L2_WRITE		BIT(18)
+#define   RTL930X_TBL_L2_CAM		BIT(16)
+#define RTL930X_TBL_L2_METHOD_CTRL0	0xb324
+#define   RTL930X_TBL_L2_METHOD_EXEC	BIT(20)
+#define   RTL930X_TBL_L2_METHOD_CAM	BIT(19)
+#define   RTL930X_TBL_L2_METHOD_NEXT_MC	(4 << 16)
+#define RTL930X_TBL_L2_METHOD_CTRL2	0xb330
+#define   RTL930X_TBL_L2_METHOD_HIT	BIT(17)
+#define   RTL930X_TBL_L2_METHOD_ROW	GENMASK(13, 0)
+#define RTL930X_TBL_L2_DATA(i)		(0xb334 + (i) * 4)
+#define RTL930X_L2_HASH_ROWS		16384
+#define RTL930X_L2_CAM_ROWS		64
+
+/* No flush covers the multicast entries: find each with the switch's own search
+ * and invalidate its row.
+ */
+static int rtl930x_spi_l2_clear_mc(struct regmap *map, bool cam)
+{
+	u32 rows = cam ? RTL930X_L2_CAM_ROWS : RTL930X_L2_HASH_ROWS;
+	u32 row = 0, val;
+	int i, ret;
+
+	while (row < rows) {
+		u32 from = row;
+
+		ret = regmap_write(map, RTL930X_TBL_L2_METHOD_CTRL0,
+				   RTL930X_TBL_L2_METHOD_EXEC |
+				   (cam ? RTL930X_TBL_L2_METHOD_CAM : 0) |
+				   RTL930X_TBL_L2_METHOD_NEXT_MC | from);
+		if (ret)
+			return ret;
+		ret = regmap_read_poll_timeout(map, RTL930X_TBL_L2_METHOD_CTRL0, val,
+					       !(val & RTL930X_TBL_L2_METHOD_EXEC),
+					       20, 100000);
+		if (ret)
+			return ret;
+		ret = regmap_read(map, RTL930X_TBL_L2_METHOD_CTRL2, &val);
+		if (ret)
+			return ret;
+
+		row = val & RTL930X_TBL_L2_METHOD_ROW;
+		/* The search wraps around */
+		if (!(val & RTL930X_TBL_L2_METHOD_HIT) || row < from)
+			return 0;
+
+		for (i = 0; i < 3; i++) {
+			ret = regmap_write(map, RTL930X_TBL_L2_DATA(i), 0);
+			if (ret)
+				return ret;
+		}
+		ret = regmap_write(map, RTL930X_TBL_L2_CTRL,
+				   RTL930X_TBL_L2_EXEC | RTL930X_TBL_L2_WRITE |
+				   (cam ? RTL930X_TBL_L2_CAM : 0) | row);
+		if (ret)
+			return ret;
+		ret = regmap_read_poll_timeout(map, RTL930X_TBL_L2_CTRL, val,
+					       !(val & RTL930X_TBL_L2_EXEC), 20, 100000);
+		if (ret)
+			return ret;
+		row++;
+	}
+
+	return 0;
+}
+
+static int rtl930x_spi_l2_clear(struct regmap *map)
+{
+	u32 val;
+	int ret;
+
+	ret = regmap_write(map, RTL930X_L2_TBL_FLUSH_CTRL + 4, 0);
+	if (ret)
+		return ret;
+	ret = regmap_write(map, RTL930X_L2_TBL_FLUSH_CTRL, RTL930X_L2_FLUSH_STS);
+	if (ret)
+		return ret;
+	ret = regmap_read_poll_timeout(map, RTL930X_L2_TBL_FLUSH_CTRL, val,
+				       !(val & RTL930X_L2_FLUSH_STS), 500, 100000);
+	if (ret)
+		return ret;
+
+	ret = rtl930x_spi_l2_clear_mc(map, false);
+	if (ret)
+		return ret;
+
+	return rtl930x_spi_l2_clear_mc(map, true);
+}
+
 #ifdef RTL930X_SPI_SPIDEV
 /* -------------------------------------------------------------------------
  * Embedded spidev passthrough character device
@@ -903,35 +998,12 @@ static int rtl930x_spi_probe(struct spi_device *spi)
 	if (!priv->smi_managed_mask)
 		priv->smi_managed_mask = RTL930X_SMI_POLL_MANAGED_MASK;
 
-	/* Flush the RTL9303 L2 table before DSA registers.  After a soft reset the
-	 * chip retains SRAM state, so pre-existing static entries (router_MAC → port 27)
-	 * persist.  The MAC address in pre-existing entries may differ from OpenWrt's
-	 * MAC; flush ensures a clean slate so our driver's dynamic L2 learning
-	 * starts from scratch.
-	 *
-	 * Register RTL930X_L2_TBL_FLUSH_CTRL = 0x9404.
-	 *   BIT(30): EXEC — write 1 to start, hardware clears when done.
-	 *   BIT(29): flush static entries too (hypothesis; BIT(30) alone only
-	 *            flushes dynamic entries — verify empirically if needed).
-	 * Writing 0 to the +4 register clears all port/VID comparators, so the
-	 * flush applies to every entry in the table. */
-	{
-		u32 flush_val;
-		int i;
-
-		regmap_write(priv->regmap, 0x9408, 0);
-		regmap_write(priv->regmap, 0x9404, BIT(30) | BIT(29));
-		for (i = 0; i < 100; i++) {
-			regmap_read(priv->regmap, 0x9404, &flush_val);
-			if (!(flush_val & BIT(30)))
-				break;
-			usleep_range(500, 1000);
-		}
-		if (flush_val & BIT(30))
-			dev_warn(&spi->dev, "RTL930x: L2 flush timed out\n");
-		else
-			dev_dbg(&spi->dev, "RTL930x: L2 table flushed\n");
-	}
+	/* The switch keeps its L2 table over a reboot of the SoC, and the DSA
+	 * driver expects to start with an empty one.
+	 */
+	ret = rtl930x_spi_l2_clear(priv->regmap);
+	if (ret)
+		dev_warn(&spi->dev, "L2 table not cleared: %d\n", ret);
 
 	priv->initialized = true;
 	g_priv = priv;
