@@ -1,0 +1,141 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: mask the CE interrupts while the Q6 is in reset
+
+When the Wi-Fi firmware of an AHB device crashes, the remoteproc core puts
+the Q6 in reset and boots it again. ath11k hears of it when the firmware's
+QMI service goes away, after the reset. A copy engine interrupt that
+arrives in between has its handler access a WCSS register, which is an
+external abort while the block is in reset:
+
+  remoteproc remoteproc0: recovering q6wcss
+  Internal error: synchronous external abort: 0000000096000210 [#1]  SMP
+  pc : ath11k_ahb_window_read32_wcn6750+0x80/0x16c [ath11k_ahb]
+   ath11k_ahb_ce_interrupt_handler+0x28/0x1a8 [ath11k_ahb]
+  Kernel panic - not syncing: synchronous external abort: Fatal exception in interrupt
+
+so a crash the driver recovers from takes the host down.
+
+Listen to the remoteproc's notifications: it announces the stop before the
+reset. Mask the interrupts then and let the tasklets, which access the same
+registers, finish. Unmask them when the driver starts the copy engines
+again, with the rings set up anew.
+---
+--- a/drivers/net/wireless/ath/ath11k/ahb.h
++++ b/drivers/net/wireless/ath/ath11k/ahb.h
+@@ -23,6 +23,9 @@
+ 
+ struct ath11k_ahb {
+ 	struct rproc *tgt_rproc;
++	struct notifier_block ssr_nb;
++	void *ssr_handle;
++	unsigned long ce_irqs_off;	/* bit 0: masked until the next start */
+ 	struct {
+ 		struct device *dev;
+ 		struct iommu_domain *iommu_domain;
+--- a/drivers/net/wireless/ath/ath11k/ahb.c
++++ b/drivers/net/wireless/ath/ath11k/ahb.c
+@@ -17,6 +17,7 @@
+ #include "hif.h"
+ #include "qmi.h"
+ #include <linux/remoteproc.h>
++#include <linux/remoteproc/qcom_rproc.h>
+ #include "pcic.h"
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/smem_state.h>
+@@ -374,8 +375,79 @@
+ 	}
+ }
+ 
++/* The CE interrupt handler and its tasklet access registers of the WCSS block. While the
++ * Q6 is in reset such an access is an external abort, fatal in interrupt context, and the
++ * QMI service that reports a firmware crash goes away only after the reset. So mask the
++ * interrupts when the remoteproc is about to stop, and until ath11k_ahb_start(), as an
++ * interrupt left from before must not run on the rings that are being torn down.
++ */
++static void ath11k_ahb_ce_irqs_mask(struct ath11k_base *ab, bool mask)
++{
++	struct ath11k_ahb *ab_ahb = ath11k_ahb_priv(ab);
++	int i, irq;
++
++	if (mask ? test_and_set_bit(0, &ab_ahb->ce_irqs_off) :
++		   !test_and_clear_bit(0, &ab_ahb->ce_irqs_off))
++		return;
++
++	for (i = 0; i < ab->hw_params.ce_count; i++) {
++		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
++			continue;
++
++		irq = ab->irq_num[ATH11K_IRQ_CE0_OFFSET + i];
++		if (mask)
++			disable_irq(irq);
++		else
++			enable_irq(irq);
++	}
++
++	if (mask)
++		ath11k_ahb_kill_tasklets(ab);
++}
++
++static int ath11k_ahb_ssr_notify(struct notifier_block *nb, unsigned long event,
++				 void *data)
++{
++	struct ath11k_ahb *ab_ahb = container_of(nb, struct ath11k_ahb, ssr_nb);
++	struct ath11k_base *ab = container_of((void *)ab_ahb, struct ath11k_base,
++					      drv_priv);
++
++	if (event == QCOM_SSR_BEFORE_SHUTDOWN)
++		ath11k_ahb_ce_irqs_mask(ab, true);
++
++	return NOTIFY_OK;
++}
++
++static void ath11k_ahb_ssr_register(struct ath11k_base *ab)
++{
++	struct ath11k_ahb *ab_ahb = ath11k_ahb_priv(ab);
++	void *handle;
++
++	if (ab->hw_params.hybrid_bus_type)
++		return;
++
++	ab_ahb->ssr_nb.notifier_call = ath11k_ahb_ssr_notify;
++	handle = qcom_register_ssr_notifier("q6wcss", &ab_ahb->ssr_nb);
++	if (IS_ERR(handle)) {
++		ath11k_warn(ab, "failed to register the SSR notifier: %ld\n",
++			    PTR_ERR(handle));
++		return;
++	}
++	ab_ahb->ssr_handle = handle;
++}
++
++static void ath11k_ahb_ssr_unregister(struct ath11k_base *ab)
++{
++	struct ath11k_ahb *ab_ahb = ath11k_ahb_priv(ab);
++
++	if (ab_ahb->ssr_handle)
++		qcom_unregister_ssr_notifier(ab_ahb->ssr_handle, &ab_ahb->ssr_nb);
++	ab_ahb->ssr_handle = NULL;
++}
++
+ static int ath11k_ahb_start(struct ath11k_base *ab)
+ {
++	ath11k_ahb_ce_irqs_mask(ab, false);
+ 	ath11k_ahb_ce_irqs_enable(ab);
+ 	ath11k_ce_rx_post_buf(ab);
+ 
+@@ -486,6 +558,7 @@
+ 	if (ab->hw_params.hybrid_bus_type)
+ 		return ath11k_pcic_free_irq(ab);
+ 
++	ath11k_ahb_ssr_unregister(ab);
+ 	ath11k_ahb_free_ce_irqs(ab, ab->hw_params.ce_count);
+ 	ath11k_ahb_free_ext_irq(ab);
+ }
+@@ -1316,6 +1389,8 @@
+ 		goto err_ce_free;
+ 	}
+ 
++	ath11k_ahb_ssr_register(ab);
++
+ 	ath11k_qmi_fwreset_from_cold_boot(ab);
+ 
+ 	return 0;
