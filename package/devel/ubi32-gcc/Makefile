@@ -31,6 +31,12 @@ UBI32_PREFIX:=$(STAGING_DIR_HOSTPKG)/ubi32
 UBI32_HOST_CFLAGS:=$(HOST_CFLAGS) -std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
 	-Wno-error=int-conversion -Wno-error=incompatible-pointer-types
 
+ifdef CONFIG_GCC_USE_GRAPHITE
+  GRAPHITE_CONFIGURE:= --with-isl=$(STAGING_DIR_HOST)
+else
+  GRAPHITE_CONFIGURE:= --without-isl --without-cloog
+endif
+
 define Package/ubi32-gcc
   SECTION:=devel
   CATEGORY:=Development
@@ -56,6 +62,7 @@ define Host/Configure
 			--with-gmp=$(STAGING_DIR_HOST) \
 			--with-mpfr=$(STAGING_DIR_HOST) \
 			--with-mpc=$(STAGING_DIR_HOST) \
+			$(GRAPHITE_CONFIGURE) \
 			--disable-nls \
 			--disable-shared \
 			--disable-threads \
