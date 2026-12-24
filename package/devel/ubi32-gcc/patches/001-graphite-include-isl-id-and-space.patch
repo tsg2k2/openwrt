@@ -1,0 +1,29 @@
+From 71f10c42d09badbc3a847bdc0755b6d320eb6bc2 Mon Sep 17 00:00:00 2001
+From: Richard Biener <rguenther@suse.de>
+Date: Wed, 1 Aug 2018 07:21:08 +0000
+Subject: [PATCH] re PR tree-optimization/86724 (Compilation error with new isl
+ 0.20 (missing includes))
+
+2018-08-01  Richard Biener  <rguenther@suse.de>
+
+	PR bootstrap/86724
+	* graphite.h: Include isl/id.h and isl/space.h to allow build
+	with ISL 0.20.
+
+From-SVN: r263193
+[ubi32-gcc forks 8.1.1 (20180506), before the gcc-8-branch backport; ChangeLog hunk dropped]
+---
+ gcc/graphite.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/gcc/graphite.h
++++ b/gcc/graphite.h
+@@ -37,6 +37,8 @@ along with GCC; see the file COPYING3.
+ #include <isl/schedule.h>
+ #include <isl/ast_build.h>
+ #include <isl/schedule_node.h>
++#include <isl/id.h>
++#include <isl/space.h>
+ 
+ typedef struct poly_dr *poly_dr_p;
+ 
