@@ -5689,6 +5689,10 @@ static void ppe_l2_sync(struct qca_ppe_priv *priv, bool on)
 
 static void ppe_l2_free(struct qca_ppe_priv *priv, struct ppe_l2_client *c)
 {
+	/* The bridge learns the client again, and steers it again, from its next frame: it has
+	 * to see one, so none may take an uplink pair past it.
+	 */
+	ppe_l2p_drop_src(priv, c->net, c->mac);
 	ppe_l2_remove(priv, c);
 	put_net(c->net);
 	memset(c, 0, sizeof(*c));
