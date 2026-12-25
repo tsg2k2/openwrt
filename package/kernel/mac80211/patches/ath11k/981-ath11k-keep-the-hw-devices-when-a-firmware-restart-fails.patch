@@ -1,0 +1,122 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: keep the hw devices when a firmware restart fails
+
+When the firmware crashes again while the driver brings it up after a crash,
+the bring-up times out. Its error path frees the ieee80211_hw devices,
+which are registered and in use, and the HAL's ring configuration. The
+restart that the second crash has queued then runs on what is left:
+
+  ath11k c000000.wifi: failed to receive wmi unified ready event: -110
+  ath11k c000000.wifi: failed to reconfigure driver on crash recovery
+  Unable to handle kernel read from unreadable memory at virtual address 0
+  pc : ath11k_dp_rx_pdev_free+0x34/0x130 [ath11k]
+   ath11k_dp_pdev_free+0x48/0x7c [ath11k]
+   ath11k_core_restart+0x60/0x164 [ath11k]
+
+Free and unregister them only while the device is not registered. Note a
+failed restart: nothing may use its rings, and the next one skips the
+teardown, which is done, and starts the firmware.
+---
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2221,11 +2221,13 @@
+ err_thermal_unregister:
+ 	ath11k_thermal_unregister(ab);
+ err_mac_unregister:
+-	ath11k_mac_unregister(ab);
++	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
++		ath11k_mac_unregister(ab);
+ err_dp_pdev_free:
+ 	ath11k_dp_pdev_free(ab);
+ err_pdev_debug:
+-	ath11k_debugfs_pdev_destroy(ab);
++	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
++		ath11k_debugfs_pdev_destroy(ab);
+ 
+ 	return ret;
+ }
+@@ -2379,7 +2381,9 @@
+ err_reo_cleanup:
+ 	ath11k_dp_pdev_reo_cleanup(ab);
+ err_mac_destroy:
+-	ath11k_mac_destroy(ab);
++	/* a restart: the hw devices are registered, and stay */
++	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
++		ath11k_mac_destroy(ab);
+ err_hif_stop:
+ 	ath11k_hif_stop(ab);
+ err_wmi_detach:
+@@ -2463,7 +2467,8 @@
+ 
+ err_core_stop:
+ 	ath11k_core_stop(ab);
+-	ath11k_mac_destroy(ab);
++	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
++		ath11k_mac_destroy(ab);
+ err_dp_free:
+ 	ath11k_dp_free(ab);
+ 	mutex_unlock(&ab->core_lock);
+@@ -2477,6 +2482,10 @@
+ {
+ 	int ret;
+ 
++	/* a restart that failed has torn all of this down already */
++	if (test_and_clear_bit(ATH11K_FLAG_RECOVERY_FAILED, &ab->dev_flags))
++		goto start;
++
+ 	mutex_lock(&ab->core_lock);
+ 	ath11k_hif_irq_disable(ab);
+ 	ath11k_hif_ce_irq_disable(ab);
+@@ -2490,6 +2499,7 @@
+ 	mutex_unlock(&ab->core_lock);
+ 
+ 	ath11k_dp_free(ab);
++start:
+ 	ath11k_hal_srng_clear(ab);
+ 
+ 	ab->free_vdev_map = (1LL << (ab->num_radios * TARGET_NUM_VDEVS(ab))) - 1;
+@@ -2497,16 +2507,19 @@
+ 	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+ 
+ 	ret = ath11k_core_qmi_firmware_ready(ab);
+-	if (ret)
+-		goto err_hal_srng_deinit;
++	if (ret) {
++		/* The firmware may have crashed again meanwhile, its next restart is
++		 * queued then. Keep what that needs (the hw devices, the HAL) and let
++		 * nothing use the rings, they are gone.
++		 */
++		set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++		set_bit(ATH11K_FLAG_RECOVERY_FAILED, &ab->dev_flags);
++		return ret;
++	}
+ 
+ 	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+ 
+ 	return 0;
+-
+-err_hal_srng_deinit:
+-	ath11k_hal_srng_deinit(ab);
+-	return ret;
+ }
+ 
+ void ath11k_core_halt(struct ath11k *ar)
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -293,6 +293,7 @@
+ 	ATH11K_FLAG_DEVICE_INIT_DONE,
+ 	ATH11K_FLAG_MULTI_MSI_VECTORS,
+ 	ATH11K_FLAG_FTM_SEGMENTED,
++	ATH11K_FLAG_RECOVERY_FAILED,
+ };
+ 
+ enum ath11k_monitor_flags {
+--- a/drivers/net/wireless/ath/ath11k/thermal.c
++++ b/drivers/net/wireless/ath/ath11k/thermal.c
+@@ -339,5 +339,6 @@
+ 		}
+ 		sysfs_remove_link(&ar->hw->wiphy->dev.kobj, "cooling_device");
+ 		thermal_cooling_device_unregister(ar->thermal.cdev);
++		ar->thermal.cdev = NULL;
+ 	}
+ }
