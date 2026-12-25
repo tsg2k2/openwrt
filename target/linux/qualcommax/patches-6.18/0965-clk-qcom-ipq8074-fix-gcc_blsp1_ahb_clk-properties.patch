@@ -1,0 +1,36 @@
+From 4c6d808dee667f9f1731296cc878b35aeddaa177 Mon Sep 17 00:00:00 2001
+From: Balaji Prakash J <bjagadee@codeaurora.org>
+Date: Wed, 22 Apr 2020 20:35:30 +0530
+Subject: [PATCH] clk: qcom: ipq8074: fix gcc_blsp1_ahb_clk properties
+
+gcc_blsp1_ahb_clk is a voted clock: it is enabled through
+APCS_CLOCK_BRANCH_ENA_VOTE, not its CBCR, and may be kept on by other
+voters. Use the vote register and BRANCH_HALT_VOTED, like the other
+voted clocks in this driver.
+
+Signed-off-by: Balaji Prakash J <bjagadee@codeaurora.org>
+Change-Id: I505cb560b31ad27a02c165fbe13bb33a2fc7d230
+Link: https://git.codelinaro.org/clo/qsdk/oss/kernel/linux-ipq-5.4/-/commit/4c6d808dee667f9f1731296cc878b35aeddaa177
+[Jonas: reworded commit message, added Link]
+Signed-off-by: Jonas Dittrich <kakadus2303@gmail.com>
+---
+ drivers/clk/qcom/gcc-ipq8074.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/qcom/gcc-ipq8074.c b/drivers/clk/qcom/gcc-ipq8074.c
+index 9a64b2603636b..84941cd4dd3b9 100644
+--- a/drivers/clk/qcom/gcc-ipq8074.c
++++ b/drivers/clk/qcom/gcc-ipq8074.c
+@@ -2110,9 +2110,10 @@ struct clk_rcg2 adss_pwm_clk_src = {
+ 
+ static struct clk_branch gcc_blsp1_ahb_clk = {
+ 	.halt_reg = 0x01008,
++	.halt_check = BRANCH_HALT_VOTED,
+ 	.clkr = {
+-		.enable_reg = 0x01008,
+-		.enable_mask = BIT(0),
++		.enable_reg = 0x0b004,
++		.enable_mask = BIT(10),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "gcc_blsp1_ahb_clk",
+ 			.parent_names = (const char *[]){
