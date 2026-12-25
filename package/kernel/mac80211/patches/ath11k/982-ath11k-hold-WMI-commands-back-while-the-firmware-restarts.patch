@@ -1,0 +1,108 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: ath11k: hold WMI commands back while the firmware restarts
+
+After a firmware crash mac80211 keeps calling the driver, for beacons, the
+channel survey and the stations, until it runs its own restart. Once the
+driver has connected to the restarted firmware nothing stops the commands of
+these calls. They come ahead of the firmware's init command, or are for
+vdevs it does not know.
+
+Let only the restart work send commands from the crash until the radios are
+halted, and nothing for a radio from there until mac80211 starts it again.
+Ask mac80211 for that when all radios are halted.
+---
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2482,6 +2482,9 @@
+ {
+ 	int ret;
+ 
++	/* a restart before this one may have cleared it since the crash */
++	set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
++
+ 	/* a restart that failed has torn all of this down already */
+ 	if (test_and_clear_bit(ATH11K_FLAG_RECOVERY_FAILED, &ab->dev_flags))
+ 		goto start;
+@@ -2517,7 +2520,9 @@
+ 		return ret;
+ 	}
+ 
+-	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
++	/* else once the radios are halted: ath11k_core_post_reconfigure_recovery() */
++	if (ab->is_reset)
++		clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+ 
+ 	return 0;
+ }
+@@ -2631,6 +2636,7 @@
+ {
+ 	struct ath11k *ar;
+ 	struct ath11k_pdev *pdev;
++	unsigned long restart = 0;
+ 	int i;
+ 
+ 	for (i = 0; i < ab->num_radios; i++) {
+@@ -2645,7 +2651,7 @@
+ 		case ATH11K_STATE_ON:
+ 			ar->state = ATH11K_STATE_RESTARTING;
+ 			ath11k_core_halt(ar);
+-			ieee80211_restart_hw(ar->hw);
++			__set_bit(i, &restart);
+ 			break;
+ 		case ATH11K_STATE_OFF:
+ 			ath11k_warn(ab,
+@@ -2669,6 +2675,14 @@
+ 
+ 		mutex_unlock(&ar->conf_mutex);
+ 	}
++
++	/* from here ATH11K_STATE_RESTARTING holds the commands of a radio back */
++	if (!ab->is_reset)
++		clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
++
++	for_each_set_bit(i, &restart, ab->num_radios)
++		ieee80211_restart_hw(ab->pdevs[i].ar->hw);
++
+ 	complete(&ab->driver_recovery);
+ }
+ 
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -303,6 +303,27 @@
+ 	return ret;
+ }
+ 
++/* A restarted firmware knows none of the vdevs and peers of before, and takes no command ahead
++ * of its init: one that mac80211 or a work still sends for them can crash it. Until mac80211
++ * starts the radio again only the restart itself may send.
++ */
++static bool ath11k_wmi_restarting(struct ath11k_pdev_wmi *wmi)
++{
++	struct ath11k_base *ab = wmi->wmi_ab->ab;
++	struct ath11k *ar;
++
++	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) ||
++	    current_work() == &ab->restart_work)
++		return false;
++
++	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags))
++		return true;
++
++	ar = ab->pdevs[wmi - wmi->wmi_ab->wmi].ar;
++
++	return ar && READ_ONCE(ar->state) == ATH11K_STATE_RESTARTING;
++}
++
+ int ath11k_wmi_cmd_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
+ 			u32 cmd_id)
+ {
+@@ -312,6 +333,9 @@
+ 
+ 	might_sleep();
+ 
++	if (ath11k_wmi_restarting(wmi))
++		return -ESHUTDOWN;
++
+ 	if (ab->hw_params.credit_flow) {
+ 		wait_event_timeout(wmi_ab->tx_credits_wq, ({
+ 			ret = ath11k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
