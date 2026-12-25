@@ -5802,6 +5802,19 @@ static void edma_remove(struct platform_device *pdev)
 	edma_port_md_free(priv);
 }
 
+static void edma_shutdown(struct platform_device *pdev)
+{
+	struct edma_priv *priv = platform_get_drvdata(pdev);
+
+	rtnl_lock();
+	netif_device_detach(priv->netdev);
+	if (netif_running(priv->netdev))
+		dev_close(priv->netdev);
+	rtnl_unlock();
+
+	edma_hw_stop(priv);
+}
+
 static const struct edma_soc_data ipq60xx_data = {
 	.txcmpl_base = 0x79000,
 	.tx_int_base = 0x91000,
@@ -5838,6 +5851,7 @@ static struct platform_driver edma_driver = {
 	},
 	.probe = edma_probe,
 	.remove = edma_remove,
+	.shutdown = edma_shutdown,
 };
 
 module_platform_driver(edma_driver);
