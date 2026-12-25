@@ -4523,6 +4523,7 @@ free:
 static bool nss_wifi_dl_drain(struct nss_wifi *nw)
 {
 	unsigned long t0 = jiffies, end = t0 + msecs_to_jiffies(NSS_DL_DRAIN_MS);
+	u32 gone = nw->ul_mb0 ? readl(nw->ul_mb0 + MBF_LANE_GONE) : 0;
 	u32 res = 0, cmp = 0;
 	int li;
 
@@ -4532,6 +4533,10 @@ static bool nss_wifi_dl_drain(struct nss_wifi *nw)
 		for (li = 0; li < nw->lanes_staged; li++) {
 			u32 off = (u32)(li + 1) * NSS_DL_RING_STRIDE;
 
+			/* its radio restarted: the rings its frames were on are gone, none completes */
+			if ((gone & BIT(li)) && li < (int)ARRAY_SIZE(nw->lanedev) &&
+			    ath11k_nss_slot_alive(nw->lanedev[li]))
+				continue;
 			res = ext_rd(nw, off + NSS_DL_CTR_RESOLVED);
 			cmp = ext_rd(nw, off + NSS_DL_CTR_COMPLETED);
 			if (res != cmp) {

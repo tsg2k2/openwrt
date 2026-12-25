@@ -9,13 +9,13 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nss-wifi-firmware
-PKG_RELEASE:=39
+PKG_RELEASE:=40
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/tsg2k2/nss-wifi-firmware.git
-PKG_SOURCE_DATE:=2026-12-16
-PKG_SOURCE_VERSION:=41a21a2b084f9870c6d0cf936b03dbd3b086d978
-PKG_MIRROR_HASH:=907d7bc7131d0d114a550b7f2b895a670e8bb022e0f456009b1a342596ee3ff1
+PKG_SOURCE_DATE:=2026-12-25
+PKG_SOURCE_VERSION:=64059c685410789bfa53664c6b292b849e5c5573
+PKG_MIRROR_HASH:=17eaaa4c9f5b6148e11f8a4648ccd19af1087c600e98adca89f67a4fc97d0221
 
 PKG_LICENSE:=GPL-2.0-only
 # mac80211: not to build against (the firmware carries frozen copies of the ath11k layouts it
