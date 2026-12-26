@@ -1,0 +1,19 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] arm64: kexec needs CPU hotplug, not system sleep
+
+machine_shutdown() takes the secondary CPUs offline with
+smp_shutdown_nonboot_cpus(), which HOTPLUG_CPU provides. The dependency
+on PM_SLEEP_SMP only pulls that in, so a kernel with CPU hotplug and
+without suspend cannot have kexec for no reason.
+
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -1696,7 +1696,7 @@ config PARAVIRT_TIME_ACCOUNTING
+ 	  If in doubt, say N here.
+ 
+ config ARCH_SUPPORTS_KEXEC
+-	def_bool PM_SLEEP_SMP
++	def_bool PM_SLEEP_SMP || HOTPLUG_CPU
+ 
+ config ARCH_SUPPORTS_KEXEC_FILE
+ 	def_bool y
