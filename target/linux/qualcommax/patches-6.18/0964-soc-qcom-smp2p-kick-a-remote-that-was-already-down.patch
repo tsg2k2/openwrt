@@ -1,0 +1,28 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] soc: qcom: smp2p: kick a remote that was already down
+
+A restarted Q6 interrupts once with its slave-kernel value at 0 and waits
+for a kick before it reports ready. The kick was sent only when the value
+had changed to 0. A kernel started by kexec finds the item its predecessor
+left in SMEM, already at 0, with its own last value at 0 too: no change,
+no kick, and every start of the Q6 timed out. The same goes for a retry
+after a start that failed before the Q6 got ready.
+
+Kick on every interrupt that finds the value at 0.
+
+--- a/drivers/soc/qcom/smp2p.c
++++ b/drivers/soc/qcom/smp2p.c
+@@ -258,8 +258,12 @@ static void qcom_smp2p_notify_in(struct
+ 		trace_smp2p_notify_in(entry, status, val);
+ 
+ 		/* No changes of this entry? */
+-		if (!status)
++		if (!status) {
++			/* Down before we first looked, it waits all the same. */
++			if (val == 0)
++				qcom_smp2p_kick(smp2p);
+ 			continue;
++		}
+ 
+ 		for_each_set_bit(i, entry->irq_enabled, 32) {
+ 			if (!(status & BIT(i)))
