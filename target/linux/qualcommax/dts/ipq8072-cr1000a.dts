@@ -102,6 +102,19 @@
 		regulator-always-on;
 		regulator-boot-on;
 	};
+
+	reg_usb_vbus: regulator-usb-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&tlmm 33 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+		pinctrl-0 = <&usb_vbus_pins>;
+		pinctrl-names = "default";
+	};
 };
 
 &soc {
@@ -723,6 +736,13 @@
 			drive-strength = <0x08>;
 			bias-pull-up;
 		};
+	};
+
+	usb_vbus_pins: usb-vbus-pins {
+		pins = "gpio33";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
 	};
 };
 
