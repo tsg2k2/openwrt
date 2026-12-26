@@ -1,0 +1,57 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: dsa: rtl_otto: tc: host byte order in the rule
+
+The flow match holds IPv4 addresses and L4 ports in network byte order, and
+struct pie_rule wants them in host order, as the L3 code fills it. The copy
+without a conversion is right on the big-endian Realtek SoCs only: behind a
+little-endian CPU a rule for port 67 looked for port 17152, was reported as
+in_hw and never matched. The VLAN id of a push action is in host order
+already and was swapped instead.
+
+No change on a big-endian host.
+
+--- a/dsa/otto_tc.c
++++ b/dsa/otto_tc.c
+@@ -200,10 +200,10 @@ static int otto_tc_parse_flow_rule(struc
+ 		dev_dbg(priv->dev, "match IPV4\n");
+ 		flow_rule_match_ipv4_addrs(rule, &match);
+ 		flow->rule.is_ipv6 = false;
+-		flow->rule.dip = match.key->dst;
+-		flow->rule.dip_m = match.mask->dst;
+-		flow->rule.sip = match.key->src;
+-		flow->rule.sip_m = match.mask->src;
++		flow->rule.dip = ntohl(match.key->dst);
++		flow->rule.dip_m = ntohl(match.mask->dst);
++		flow->rule.sip = ntohl(match.key->src);
++		flow->rule.sip_m = ntohl(match.mask->src);
+ 	} else if (control.key->addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS &&
+ 		   flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS)) {
+ 		struct flow_match_ipv6_addrs match;
+@@ -222,10 +222,10 @@ static int otto_tc_parse_flow_rule(struc
+ 
+ 		dev_dbg(priv->dev, "match PORTS\n");
+ 		flow_rule_match_ports(rule, &match);
+-		flow->rule.dport = match.key->dst;
+-		flow->rule.dport_m = match.mask->dst;
+-		flow->rule.sport = match.key->src;
+-		flow->rule.sport_m = match.mask->src;
++		flow->rule.dport = ntohs(match.key->dst);
++		flow->rule.dport_m = ntohs(match.mask->dst);
++		flow->rule.sport = ntohs(match.key->src);
++		flow->rule.sport_m = ntohs(match.mask->src);
+ 	}
+ 
+ 	/* TODO: ICMP */
+@@ -349,10 +349,10 @@ static int otto_tc_add_flow(struct otto_
+ /*			TODO: act->vlan.proto */
+ 			flow->rule.ivid_act = PIE_ACT_VID_ASSIGN;
+ 			flow->rule.ivid_sel = true;
+-			flow->rule.ivid_data = htons(act->vlan.vid);
++			flow->rule.ivid_data = act->vlan.vid;
+ 			flow->rule.ovid_act = PIE_ACT_VID_ASSIGN;
+ 			flow->rule.ovid_sel = true;
+-			flow->rule.ovid_data = htons(act->vlan.vid);
++			flow->rule.ovid_data = act->vlan.vid;
+ 			flow->rule.fwd_mod_to_cpu = true;
+ 			break;
+ 
