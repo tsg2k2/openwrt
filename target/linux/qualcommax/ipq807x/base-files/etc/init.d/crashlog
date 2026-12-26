@@ -1,38 +1,67 @@
 #!/bin/sh /etc/rc.common
 # Keep what ramoops caught before the last restart. A panic or oops leaves a
 # dmesg record: copied to /mnt/data/crashlog/<time> (the newest 5) and logged.
-# The previous boot's console is always there: kept as crashlog/last-console.
-# Then cleared from pstore so the RAM region holds the next one.
+# The previous boot's console survives every warm restart: kept as
+# crashlog/last-console, the ones before it as last-console.1 to .4. Then
+# cleared from pstore so the RAM region holds the next one.
+# No console at all means the RAM was lost: the power went, or the watchdog
+# ended a hang. The SoC does not tell those two apart (the watchdog's status
+# bit reads 0 after a bite too). Each start adds a line to crashlog/restarts.
 
 START=13
 
 DIR=/mnt/data/crashlog
 KEEP=5
+DONE=/var/run/crashlog.done
+
+# $1=what the last restart was
+note_restart() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$DIR/restarts"
+	tail -n 50 "$DIR/restarts" > "$DIR/restarts.new" &&
+		mv "$DIR/restarts.new" "$DIR/restarts"
+}
 
 start() {
 	local f n stamp dest
 
 	[ -d /sys/fs/pstore ] || return 0
-	ls /sys/fs/pstore/* >/dev/null 2>&1 || return 0
+	# once per boot: a second run would find pstore empty
+	[ -e "$DONE" ] && return 0
+	: > "$DONE"
 
 	grep -qs " /mnt/data " /proc/mounts || DIR=/root/crashlog
 	mkdir -p "$DIR" || return 0
+
+	if ! ls /sys/fs/pstore/* >/dev/null 2>&1; then
+		note_restart "cold: power loss, or a hang the watchdog ended"
+		logger -t crashlog -p daemon.warn "the last restart was cold (power loss, or a hang the watchdog ended), no log survived"
+		return 0
+	fi
 
 	n=$(ls /sys/fs/pstore | grep -vc '^console-')
 	if [ "$n" -gt 0 ]; then
 		stamp=$(date +%Y%m%d-%H%M%S)
 		dest="$DIR/$stamp"
 		mkdir -p "$dest" && cp /sys/fs/pstore/* "$dest/"
+		note_restart "crash: $dest"
 		logger -t crashlog -p daemon.warn "the last restart left $n crash record(s): $dest"
 
 		# the newest $KEEP only
 		ls -1d "$DIR"/2*/ 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | while read -r f; do
 			rm -rf "${f:?}"
 		done
+	else
+		note_restart "warm"
 	fi
 
 	for f in /sys/fs/pstore/console-*; do
-		[ -f "$f" ] && cp "$f" "$DIR/last-console"
+		[ -f "$f" ] || continue
+		for n in 3 2 1; do
+			[ -f "$DIR/last-console.$n" ] &&
+				mv "$DIR/last-console.$n" "$DIR/last-console.$((n + 1))"
+		done
+		[ -f "$DIR/last-console" ] && mv "$DIR/last-console" "$DIR/last-console.1"
+		cp "$f" "$DIR/last-console"
 	done
 	rm -f /sys/fs/pstore/*
 }
