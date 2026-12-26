@@ -27,8 +27,8 @@ include $(INCLUDE_DIR)/host-build.mk
 include $(INCLUDE_DIR)/package.mk
 
 UBI32_PREFIX:=$(STAGING_DIR_HOSTPKG)/ubi32
-# 2018 sources: GCC 14 made these errors
-UBI32_HOST_CFLAGS:=$(HOST_CFLAGS) -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
+# 2018 sources: GCC 14 made these errors, and GCC 15 defaults to C23
+UBI32_HOST_CFLAGS:=$(HOST_CFLAGS) -std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
 	-Wno-error=int-conversion -Wno-error=incompatible-pointer-types
 
 define Package/ubi32-gcc
