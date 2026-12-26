@@ -1,0 +1,81 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: dsa: rtl_otto: keep the CPU port in every multicast group
+
+A multicast group with members on switch ports was forwarded to those ports
+only. A member on another interface of the same bridge, a Wi-Fi client, got
+the stream while no switch port had joined (an unknown group floods) and
+lost it when one did. DSA has no notification for such members.
+
+Keep the CPU port in every group and let the bridge deliver to the members
+the switch does not know. The cost is a copy of each known group to the
+host, as an unknown group has it already.
+
+---
+diff --git a/dsa/otto_dsa.h b/dsa/otto_dsa.h
+index e4a1aec..62e0873 100644
+--- a/dsa/otto_dsa.h
++++ b/dsa/otto_dsa.h
+@@ -454,6 +454,8 @@ struct otto_dsa_priv {
+ 	struct workqueue_struct *wq;
+ 	bool eee_enabled;
+ 	DECLARE_BITMAP(mc_group_bm, MAX_MC_GROUPS);
++	/** @mc_group_host: Groups the bridge itself has joined */
++	DECLARE_BITMAP(mc_group_host, MAX_MC_GROUPS);
+ 	/**
+ 	 * @mc_lag_del: Per multicast group, the LAG members (bit) that already
+ 	 * asked to delete the entry. A bridge replays the deletion for every
+diff --git a/dsa/otto_fdb.c b/dsa/otto_fdb.c
+index b9d52ad..33b7876 100644
+--- a/dsa/otto_fdb.c
++++ b/dsa/otto_fdb.c
+@@ -994,6 +994,12 @@ static bool otto_fdb_mdb_entry_valid(const struct otto_l2_entry *e)
+ 	       e->mc_portmask_index < MC_PMASK_GROUPS;
+ }
+ 
++/* The CPU port is in every group. DSA only reports the members on this switch
++ * and the bridge itself: a member behind another interface of the bridge, such
++ * as a Wi-Fi AP, would lose the stream as soon as a switch port joined too. The
++ * bridge passes the frame on to such members alone, the switch has served its
++ * own.
++ */
+ static int otto_fdb_mc_group_alloc(struct otto_dsa_priv *priv, int port)
+ {
+ 	int mc_group = find_first_zero_bit(priv->mc_group_bm, MC_PMASK_GROUPS);
+@@ -1003,7 +1009,8 @@ static int otto_fdb_mc_group_alloc(struct otto_dsa_priv *priv, int port)
+ 		return -1;
+ 
+ 	set_bit(mc_group, priv->mc_group_bm);
+-	portmask = BIT_ULL(port);
++	__assign_bit(mc_group, priv->mc_group_host, port == priv->r->cpu_port);
++	portmask = BIT_ULL(port) | BIT_ULL(priv->r->cpu_port);
+ 	priv->l2->write_mcast_pmask(mc_group, portmask);
+ 
+ 	return mc_group;
+@@ -1020,6 +1027,9 @@ static int otto_fdb_mc_group_add_port(struct otto_dsa_priv *priv, int mc_group,
+ 	if (ret)
+ 		return ret;
+ 
++	if (port == priv->r->cpu_port)
++		__set_bit(mc_group, priv->mc_group_host);
++
+ 	portmask |= BIT_ULL(port);
+ 	priv->l2->write_mcast_pmask(mc_group, portmask);
+ 
+@@ -1038,7 +1048,16 @@ static int otto_fdb_mc_group_del_port(struct otto_dsa_priv *priv, int mc_group,
+ 	if (ret)
+ 		return ret;
+ 
+-	portmask &= ~BIT_ULL(port);
++	if (port == priv->r->cpu_port)
++		__clear_bit(mc_group, priv->mc_group_host);
++	else
++		portmask &= ~BIT_ULL(port);
++
++	/* Only the CPU port is left, and the bridge has not joined */
++	if (portmask == BIT_ULL(priv->r->cpu_port) &&
++	    !test_bit(mc_group, priv->mc_group_host))
++		portmask = 0;
++
+ 	priv->l2->write_mcast_pmask(mc_group, portmask);
+ 	*empty = !portmask;
+ 	if (*empty)
