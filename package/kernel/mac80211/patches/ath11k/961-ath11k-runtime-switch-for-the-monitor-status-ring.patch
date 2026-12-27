@@ -75,7 +75,7 @@ Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
  		if (ath11k_debugfs_rx_filter(ar))
  			tlv_filter.rx_filter = ath11k_debugfs_rx_filter(ar);
  	}
-@@ -6620,6 +6632,80 @@
+@@ -6620,6 +6632,84 @@
  	return ret;
  }
  
@@ -144,9 +144,13 @@ Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
 +	int i;
 +
 +	mutex_lock(&ath11k_mon_lock);
-+	for (i = 0; i < ARRAY_SIZE(ath11k_mon_ars); i++) {
-+		if (add ? !ath11k_mon_ars[i] : ath11k_mon_ars[i] == ar) {
-+			ath11k_mon_ars[i] = add ? ar : NULL;
++	/* a restart after a firmware crash starts a radio again without a stop: one entry each */
++	for (i = 0; i < ARRAY_SIZE(ath11k_mon_ars); i++)
++		if (ath11k_mon_ars[i] == ar)
++			ath11k_mon_ars[i] = NULL;
++	for (i = 0; add && i < ARRAY_SIZE(ath11k_mon_ars); i++) {
++		if (!ath11k_mon_ars[i]) {
++			ath11k_mon_ars[i] = ar;
 +			break;
 +		}
 +	}
@@ -156,7 +160,7 @@ Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
  static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
  {
  	int recovery_start_count;
-@@ -6688,6 +6774,7 @@
+@@ -6688,6 +6778,7 @@
  		goto err;
  	}
  
@@ -164,7 +168,7 @@ Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
  	if (test_bit(WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT, ar->wmi->wmi_ab->svc_map)) {
  		ret = ath11k_wmi_scan_prob_req_oui(ar, ar->mac_addr);
  		if (ret) {
-@@ -6740,7 +6827,7 @@
+@@ -6740,7 +6831,7 @@
  	/* Configure monitor status ring with default rx_filter to get rx status
  	 * such as rssi, rx_duration.
  	 */
@@ -173,7 +177,7 @@ Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
  	if (ret) {
  		ath11k_err(ab, "failed to configure monitor status ring with default rx_filter: (%d)\n",
  			   ret);
-@@ -6764,6 +6851,7 @@
+@@ -6764,6 +6855,7 @@
  
  	rcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],
  			   &ab->pdevs[ar->pdev_idx]);
@@ -181,7 +185,7 @@ Signed-off-by: Yury Ilyanok <yury.ilyanok@gmail.com>
  
  	return 0;
  
-@@ -6782,6 +6870,7 @@
+@@ -6782,6 +6874,7 @@
  	int ret;
  
  	ath11k_mac_drain_tx(ar);
