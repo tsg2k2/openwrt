@@ -53,6 +53,18 @@ The images land in `bin/targets/qualcommax/ipq807x/`:
 - From OpenWrt: `sysupgrade` with the sysupgrade image.
 - Fresh install: the factory image. The initramfs image runs from RAM if you want to try
   the build first.
+- The first boot of an installed OpenWrt formats the stock firmware's encrypted data
+  partition as `/mnt/data`: what stock kept there is gone, also if you go back to stock.
+  The stock slot itself is left alone, and a system running from RAM formats nothing.
 - After the first boot, set Network → Firewall → Routing/NAT offloading to **Hardware**.
   The Wi-Fi offload arms about two minutes after boot; its settings are under
   Network → NSS WiFi Offload.
+
+## Defaults that differ from stock OpenWrt
+
+- **Flow control** is off on `wan` and negotiated on `lan1`, `lan2`, `lan10g` and `moca`, so a
+  10G host streaming to a 2.5G port is slowed down instead of losing packets.
+- **Energy Efficient Ethernet** is off on `lan10g`: with it on, the 10G host often ignored
+  the flow control. To turn it on: Network → Interfaces → Devices → lan10g.
+- **MoCA** is part of `br-lan`. Its chip joins the coax network when the `moca` port comes up
+  and leaves it about ten seconds after the port goes down.
