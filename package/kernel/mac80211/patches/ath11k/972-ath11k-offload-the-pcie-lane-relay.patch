@@ -174,7 +174,7 @@ index 61781d1..f905f85 100644
  	spin_unlock_irqrestore(&ath11k_nss_dlr_lock, flags);
  	return 0;
  }
-@@ -2069,3 +2144,67 @@ void ath11k_nss_reset(void)
+@@ -2069,3 +2144,68 @@ void ath11k_nss_reset(void)
  	pr_info("NSSoff: offload state reset: the radios can be granted again\n");
  }
  EXPORT_SYMBOL_GPL(ath11k_nss_reset);
@@ -204,7 +204,8 @@ index 61781d1..f905f85 100644
 +			u32 reg_base, val;
 +
 +			spin_lock_bh(&w->lock);
-+			if (!w->initialized) {
++			/* a crashed device's registers are gone; its restart sets the rings up anew */
++			if (!w->initialized || !ath11k_nss_regs_live(ab)) {
 +				spin_unlock_bh(&w->lock);
 +				continue;
 +			}

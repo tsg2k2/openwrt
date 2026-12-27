@@ -787,7 +787,7 @@ to it:
  #if IS_ENABLED(CONFIG_IPV6)
 --- /dev/null
 +++ b/drivers/net/wireless/ath/ath11k/nss_offload.c
-@@ -0,0 +1,2149 @@
+@@ -0,0 +1,2151 @@
 +// SPDX-License-Identifier: BSD-3-Clause-Clear
 +/*
 + * Datapath offload: the ath11k side of handing a device's REO, refill and TCL rings to an
@@ -1688,6 +1688,8 @@ to it:
 +	srng = &ab->hal.srng_list[ab->dp.tx_ring[ring].tcl_data_ring.ring_id];
 +	if (!srng->initialized)
 +		return -ENODEV;
++	if (!ath11k_nss_regs_live(ab))
++		return -EAGAIN;
 +	*hp = ath11k_hif_read32(ab, ath11k_nss_srng_off(ab, srng->u.src_ring.hp_addr));
 +	return 0;
 +}
