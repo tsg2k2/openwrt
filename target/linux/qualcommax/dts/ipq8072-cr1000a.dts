@@ -784,6 +784,8 @@
 	 * via phy_device_reset() with the OEM 5ms/50ms timing.
 	 */
 	mxl3711: ethernet-phy@f {
+		compatible = "ethernet-phy-id0243.4771",
+			     "ethernet-phy-ieee802.3-c22";
 		reg = <0x0f>;
 		label = "moca";	/* names its hwmon temperature */
 		reset-gpios = <&tlmm 56 GPIO_ACTIVE_LOW>;
