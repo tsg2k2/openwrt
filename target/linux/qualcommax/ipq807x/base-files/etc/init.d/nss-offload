@@ -192,6 +192,12 @@ reload_service() {
 		stop_service
 		return 0
 	fi
+	if [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" != 1 ]; then
+		[ -d /sys/module/nss_wifi ] &&
+			log "reload: hardware flow offloading was turned off -- stopping the offload"
+		stop_service
+		return 0
+	fi
 	[ -d /sys/module/nss_wifi ] || { start_service; return; }
 	if [ "$(start_options)" != "$(cat "$STAMP" 2>/dev/null)" ]; then
 		log "reload: a start-time option changed -- restarting the offload"
@@ -206,5 +212,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "nss"
+	procd_add_reload_trigger "nss" "firewall"
 }
