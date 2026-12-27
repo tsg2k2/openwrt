@@ -1,0 +1,65 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: dsa: rtl_otto: VLAN tags independent of the order of changes
+
+Whether a VLAN keeps its tags under the 802.1Q tagger was decided by the
+VLAN filtering flag of the port being added. DSA sets that flag on user
+ports only, so adding the bridge itself to a VLAN, which adds the CPU port,
+made every member untagged. If that came after the ports were added, frames
+of the VLAN reached the host without a tag, where the tagger dropped them,
+and a tagged port sent them untagged.
+
+Follow the bridge's flags in either order.
+
+DSA also changes that flag only after the filtering callback, which programs
+the PVID: turning filtering on for a port already in a bridge left it in the
+mode that takes every frame into the tag_8021q VLAN, until its VLANs changed.
+Use the driver's own flag there.
+
+---
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index 75c2e9f..b850003 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -368,7 +368,8 @@ void otto_vlan_port_commit_pvid(struct otto_dsa_priv *priv, int port)
+ 		struct otto_dsa_port *p = &priv->ports[port];
+ 
+ 		otto_vlan_port_set_unaware_vid(priv, port, 0);
+-		if (dsa_port_is_vlan_filtering(dp)) {
++		/* not DSA's flag, which changes only after the callback */
++		if (p->vlan_filtering) {
+ 			/* Without a bridge PVID (a tagged-only trunk) the tag_8021q
+ 			 * PVID must not take every frame either: a tagged frame keeps
+ 			 * its VLAN, and an untagged one (a BPDU, LLDP) goes to the
+@@ -1355,8 +1356,6 @@ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
+ 	priv->ports[port].vlan_filtering = vlan_filtering;
+ 	otto_vlan_port_commit_pvid(priv, port);
+ 
+-	otto_vlan_port_commit_pvid(priv, port);
+-
+ 	/* Do we need to do something to the CPU-Port, too? */
+ 	mutex_unlock(&priv->reg_mutex);
+ 	otto_l3_bridge_changed(priv);
+@@ -1494,14 +1493,15 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 		info.member_ports |= BIT_ULL(port);
+ 	if (port != priv->r->cpu_port)
+ 		info.member_ports |= BIT_ULL(priv->r->cpu_port);
+-	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q &&
+-	    dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
+-		/* A VLAN-filtering bridge under the 802.1Q tagger: the conduit link
+-		 * carries 802.1Q, so the CPU port is a TAGGED member (the host tells
+-		 * the bridge VLANs apart by it) and a user port egresses the way the
+-		 * bridge asked. Forcing every member untagged dropped the tag of a
+-		 * tagged VLAN on the way out (lan1:t delivered untagged) and on the
+-		 * way to the CPU, where the tagger cannot tell the VLAN any more.
++	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q) {
++		/* The 802.1Q tagger: the conduit link carries 802.1Q, so the CPU
++		 * port is a TAGGED member (the host tells the bridge VLANs apart by
++		 * it) and a user port egresses the way the bridge asked. Forcing
++		 * every member untagged dropped the tag of a tagged VLAN on the way
++		 * out (lan1:t delivered untagged) and on the way to the CPU, where
++		 * the tagger cannot tell the VLAN any more. No VLAN filtering check:
++		 * DSA never sets that flag on the CPU port, and a VLAN-unaware
++		 * bridge passes no frame in these VLANs.
+ 		 */
+ 		info.untagged_ports &= ~BIT_ULL(priv->r->cpu_port);
+ 		if (port != priv->r->cpu_port) {
