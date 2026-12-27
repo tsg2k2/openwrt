@@ -1,0 +1,39 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# Energy Efficient Ethernet on lan10g: off by default.
+#
+# The RTL9303 ports negotiate flow control (64-pause-policy), so that a 10G
+# host streaming to a 2.5G port is paused instead of losing frames.  With EEE
+# the 10G PHY puts the direction towards that host to sleep while the host
+# sends, and that is the direction the pause frames take: on most link-ups the
+# host then did not stop, and 24 % of a UDP stream was lost; with EEE off none
+# was, on every link-up (measured 2026-12-27).
+#
+# The WAN port has flow control off and keeps EEE.
+#
+# Done once (network.globals.lan10g_eee_default marks it), and only when the
+# option is absent, so a value a user sets is kept.  Set eee=1 on the device
+# to turn it on.
+case "$board" in
+verizon,cr1000a)
+	[ -n "$(uci -q get network.globals.lan10g_eee_default)" ] && exit 0
+
+	sec=
+	for s in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.name='lan10g'$/\1/p"); do
+		[ "$(uci -q get network.$s)" = device ] && sec=$s && break
+	done
+	if [ -z "$sec" ]; then
+		sec=$(uci add network device)
+		uci set network.$sec.name=lan10g
+	fi
+	[ -n "$(uci -q get network.$sec.eee)" ] || uci set network.$sec.eee=0
+
+	uci -q get network.globals >/dev/null || uci set network.globals=globals
+	uci set network.globals.lan10g_eee_default=0
+	uci commit network
+	;;
+esac
+
+exit 0
