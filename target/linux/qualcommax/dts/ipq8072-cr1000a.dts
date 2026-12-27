@@ -102,6 +102,19 @@
 		regulator-always-on;
 		regulator-boot-on;
 	};
+
+	reg_usb_vbus: regulator-usb-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&tlmm 33 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+		pinctrl-0 = <&usb_vbus_pins>;
+		pinctrl-names = "default";
+	};
 };
 
 &soc {
@@ -724,6 +737,13 @@
 			bias-pull-up;
 		};
 	};
+
+	usb_vbus_pins: usb-vbus-pins {
+		pins = "gpio33";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
 };
 
 &mdio {
@@ -764,6 +784,8 @@
 	 * via phy_device_reset() with the OEM 5ms/50ms timing.
 	 */
 	mxl3711: ethernet-phy@f {
+		compatible = "ethernet-phy-id0243.4771",
+			     "ethernet-phy-ieee802.3-c22";
 		reg = <0x0f>;
 		label = "moca";	/* names its hwmon temperature */
 		reset-gpios = <&tlmm 56 GPIO_ACTIVE_LOW>;
