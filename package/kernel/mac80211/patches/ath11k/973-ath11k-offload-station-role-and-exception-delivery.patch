@@ -116,16 +116,17 @@ own 6 GHz download (station offload) 1.01-1.12 -> 1.48-1.52 Gbit/s.
  	ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
  	if (ret)
  		ath11k_warn(ar->ab, "failed to down vdev %i: %d\n",
-@@ -10053,6 +10061,13 @@ static int ath11k_mac_station_remove(str
+@@ -10053,6 +10061,14 @@ static int ath11k_mac_station_remove(str
  		}
  	}
  
 +	/*
 +	 * A station vdev's TX context searches by its AP peer's AST index: withdrawn before that
 +	 * peer goes (mac80211 flushes the station before the disassoc reaches
-+	 * ath11k_bss_disassoc, whose withdrawal is then the backstop).
++	 * ath11k_bss_disassoc, whose withdrawal is then the backstop). A TDLS peer going away
++	 * leaves the AP peer, and the context, in place.
 +	 */
-+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA)
++	if (arvif->vdev_type == WMI_VDEV_TYPE_STA && !sta->tdls)
 +		ath11k_dp_nss_unpublish_vdev(ar, arvif);
  	ath11k_dp_peer_cleanup(ar, arvif->vdev_id, sta->addr);
  
