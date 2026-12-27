@@ -1,0 +1,98 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: dsa: rtl_otto: a configured EEE setting survives a boot
+
+The driver turned EEE on when a port was opened for the first time. netifd
+applies the configured settings before that, while the port still reads as
+EEE off: "off" was then no change, the request ended in the ethtool core,
+and the first open turned EEE on.
+
+Apply the default before the EEE state is first read or set as well.
+
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -477,25 +477,7 @@
+ 		regmap_clear_bits(priv->map, RTL930X_L2_PORT_DABLK_CTRL, BIT(port));
+ 	}
+ 
+-	/* EEE defaults to on for EEE-capable PHY ports. Done
+-	 * once per port so an ethtool --set-eee override is not undone by a
+-	 * later ifdown/ifup cycle. The MAC side only enters LPI once the
+-	 * PHY has actually negotiated EEE (see phylink_mac_link_up). The
+-	 * AQR113C 10G port needs its system-interface EEE enabled too,
+-	 * which the aquantia PHY driver handles for USXGMII. */
+-	if (phydev && !priv->ports[port].eee_defaulted &&
+-	    !linkmode_empty(phydev->supported_eee)) {
+-		struct ethtool_keee e = {};
+-
+-		e.eee_enabled = true;
+-		e.tx_lpi_enabled = true;
+-
+-		priv->mac->set_eee(priv, port, true);
+-		if (phy_ethtool_set_eee(phydev, &e))
+-			pr_warn("%s: port %d: EEE advertisement failed\n",
+-				__func__, port);
+-		priv->ports[port].eee_defaulted = true;
+-	}
++	otto_mac_eee_default(priv, port, phydev);
+ 
+ 	return 0;
+ }
+--- a/dsa/otto_mac.c
++++ b/dsa/otto_mac.c
+@@ -849,12 +849,45 @@
+ 	return 0;
+ }
+ 
++/* EEE defaults to on for EEE-capable PHY ports. Done once per port, when its
++ * EEE state is first asked for or set, or else when it is first opened: a
++ * setting made before the first open then differs from the default and is
++ * applied, and no setting is undone by a later ifdown/ifup cycle. The MAC side
++ * only enters LPI once the PHY has actually negotiated EEE (see
++ * phylink_mac_link_up). The AQR113C 10G port needs its system-interface EEE
++ * enabled too, which the aquantia PHY driver handles for USXGMII.
++ */
++void otto_mac_eee_default(struct otto_dsa_priv *priv, int port, struct phy_device *phydev)
++{
++	struct ethtool_keee e = {
++		.eee_enabled = true,
++		.tx_lpi_enabled = true,
++	};
++
++	if (!phydev || priv->ports[port].eee_defaulted ||
++	    linkmode_empty(phydev->supported_eee))
++		return;
++
++	priv->mac->set_eee(priv, port, true);
++	if (phy_ethtool_set_eee(phydev, &e))
++		pr_warn("%s: port %d: EEE advertisement failed\n",
++			__func__, port);
++	priv->ports[port].eee_defaulted = true;
++}
++
+ bool otto_mac_support_eee(struct dsa_switch *ds, int port)
+ {
+ 	struct otto_dsa_priv *priv = ds->priv;
+ 
+ 	/* TODO: do this better */
+-	return (priv->ports[port].phy != 0);
++	if (!priv->ports[port].phy)
++		return false;
++
++	/* Before the caller reads the state or compares a request with it. */
++	if (dsa_is_user_port(ds, port) && dsa_to_port(ds, port)->user)
++		otto_mac_eee_default(priv, port, dsa_to_port(ds, port)->user->phydev);
++
++	return true;
+ }
+ 
+ int otto_mac_set_eee(struct dsa_switch *ds, int port, struct ethtool_keee *e)
+--- a/dsa/otto_mac.h
++++ b/dsa/otto_mac.h
+@@ -61,6 +61,7 @@
+ 			       struct phylink_config *config);
+ int otto_mac_port_max_mtu(struct dsa_switch *ds, int port);
+ int otto_mac_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu);
++void otto_mac_eee_default(struct otto_dsa_priv *priv, int port, struct phy_device *phydev);
+ bool otto_mac_support_eee(struct dsa_switch *ds, int port);
+ int otto_mac_set_eee(struct dsa_switch *ds, int port, struct ethtool_keee *e);
+ 
