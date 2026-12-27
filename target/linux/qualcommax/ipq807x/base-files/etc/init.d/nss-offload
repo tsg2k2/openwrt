@@ -24,6 +24,17 @@ log() { logger -t nss-offload "$*"; echo "nss-offload: $*"; }
 
 nss_dev() { ls -d /sys/bus/platform/drivers/nss-wifi/*/ 2>/dev/null | grep -v '/module/$' | head -1; }
 nss_state() { local d=$(nss_dev); [ -n "$d" ] && cut -d' ' -f1 "${d}state" 2>/dev/null; }
+# rmmod refuses while anything holds one of the module's files open (a status page reading
+# debugfs at that instant): a short retry, or one such read leaves the offload off for good
+nss_rmmod() {
+	local i
+	for i in 1 2 3 4 5 6 7 8; do
+		rmmod nss_wifi 2>/dev/null && return 0
+		[ -d /sys/module/nss_wifi ] || return 0
+		sleep 1
+	done
+	return 1
+}
 valid_list() { case "$1" in "" ) return 0 ;; *[!0-9,]* | ,* | *, | *,,*) return 1 ;; esac; return 0; }
 
 # the NSS core the Wi-Fi service runs on: the remoteproc its device sits under (it exists before
@@ -124,7 +135,7 @@ start_service() {
 	waiting | armed | granted) log "nss-wifi is $st already"; return 0 ;;
 	revoked | stopped | failed)
 		log "nss-wifi is $st: reloading it"
-		rmmod nss_wifi 2>/dev/null || { log "nss-wifi could not be removed -- WiFi stays native"; return 1; } ;;
+		nss_rmmod || { log "nss-wifi could not be removed -- WiFi stays native"; return 1; } ;;
 	esac
 
 	fw=$(uci -q get nss.offload.firmware)
@@ -183,7 +194,7 @@ stop_service() {
 
 	rm -f "$STAMP"
 	[ -d /sys/module/nss_wifi ] || return 0
-	rmmod nss_wifi 2>/dev/null && log "stop: nss-wifi removed (${st:-unbound}): WiFi is native" ||
+	nss_rmmod && log "stop: nss-wifi removed (${st:-unbound}): WiFi is native" ||
 		log "stop: nss-wifi could not be removed (${st:-unbound})"
 }
 
