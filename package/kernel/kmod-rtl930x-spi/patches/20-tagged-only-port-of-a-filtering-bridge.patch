@@ -1,0 +1,32 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: dsa: rtl_otto: a tagged-only port of a VLAN-filtering bridge
+
+Under the 802.1Q tagger a port of a VLAN-filtering bridge without a bridge
+PVID kept the tag_8021q PVID in the mode that takes every frame, so its
+tagged VLANs ended up in the tag_8021q VLAN and never reached the bridge.
+
+Such a port now classifies only untagged frames, into its own VLAN: they
+reach the host alone (BPDUs, LLDP), and a tagged frame keeps its VLAN.
+
+---
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index b22936a..fe636d5 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -368,8 +368,14 @@ void otto_vlan_port_commit_pvid(struct otto_dsa_priv *priv, int port)
+ 		struct otto_dsa_port *p = &priv->ports[port];
+ 
+ 		otto_vlan_port_set_unaware_vid(priv, port, 0);
+-		if (dsa_port_is_vlan_filtering(dp) && p->pvid_bridge) {
+-			p->pvid = p->pvid_bridge;
++		if (dsa_port_is_vlan_filtering(dp)) {
++			/* Without a bridge PVID (a tagged-only trunk) the tag_8021q
++			 * PVID must not take every frame either: a tagged frame keeps
++			 * its VLAN, and an untagged one (a BPDU, LLDP) goes to the
++			 * host alone, in the port's own VLAN, where the bridge drops
++			 * what it has no VLAN for.
++			 */
++			p->pvid = p->pvid_bridge ?: dsa_tag_8021q_standalone_vid(dp);
+ 			priv->vlan->port_pvid_set(priv, port, p->pvid, false);
+ 		} else if (p->pvid_8021q) {
+ 			p->pvid = p->pvid_8021q;
