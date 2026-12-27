@@ -22,12 +22,17 @@ verizon,cr1000a)
 		[ "$(uci -q get firewall.$r.src)" = wan ] || continue
 		[ "$(uci -q get firewall.$r.target)" = ACCEPT ] || continue
 		[ "$(uci -q get firewall.$r.enabled)" = 0 ] && continue
-		case " $(uci -q get firewall.$r.dest_port | tr ',:-' '   ') " in
-		*" 22 "*) wan_ssh=1 ;;
-		esac
+		# a port list; each item is a port or a range (lo-hi or lo:hi)
+		for p in $(uci -q get firewall.$r.dest_port | tr ',' ' '); do
+			lo=${p%%[-:]*}; hi=${p##*[-:]}
+			case "$lo$hi" in "" | *[!0-9]*) continue ;; esac
+			[ "${lo:-0}" -le 22 ] && [ "${hi:-65535}" -ge 22 ] && wan_ssh=1
+		done
 	done
 
-	if [ -z "$wan_ssh" ] && [ -z "$(uci -q get dropbear.@dropbear[0].Interface)" ]; then
+	# without a network named lan dropbear would find no address to listen on
+	if [ -z "$wan_ssh" ] && [ -z "$(uci -q get dropbear.@dropbear[0].Interface)" ] &&
+	   [ "$(uci -q get network.lan)" = interface ]; then
 		uci set dropbear.@dropbear[0].Interface=lan
 	fi
 	uci set dropbear.@dropbear[0].lan_default=1
