@@ -5,7 +5,7 @@ src-git routing https://git.openwrt.org/feed/routing.git^ea8633da9c461a9bdc62a03
 src-git telephony https://git.openwrt.org/feed/telephony.git^06feffc2c154993f555b43756ef7db6dd7e58225
 src-git video https://github.com/openwrt/video.git^55ed35b106afe87ce287fc5362509460d395a80f
 # Verizon CR1000A: MXL3711 MoCA 2.5G PHY driver + firmware, and its LuCI status app.
-src-git mxl https://github.com/tsg2k2/kmod-phy-mxl371x.git^33dbf834e0223ebf5cdf9e81fe05dd4af6378691
+src-git mxl https://github.com/tsg2k2/kmod-phy-mxl371x.git^e69c5121ebe4b8c034fb81565830be8bdaaf3616
 src-git luci_moca https://github.com/tsg2k2/luci-app-moca.git^5ec3205773091567a3eb06737e5fb688cd5ea6f3
 #src-git targets https://github.com/openwrt/targets.git
 #src-git oldpackages http://git.openwrt.org/packages.git
