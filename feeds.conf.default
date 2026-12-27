@@ -1,7 +1,7 @@
-src-git packages https://git.openwrt.org/feed/packages.git^8ebc872df7b43eda12852c6685620a7b447bef9d
+src-git packages https://git.openwrt.org/feed/packages.git^c06882b5a13378bdcc62a09090716f60526c0c90
 # CR1000A: upstream LuCI plus the device dialog's EEE, green Ethernet and downshift.
-src-git luci https://github.com/tsg2k2/luci.git^4feb1eedff18328210b70796600cbde9a9bfe910
-src-git routing https://git.openwrt.org/feed/routing.git^ea8633da9c461a9bdc62a0323439d31180762e03
+src-git luci https://github.com/tsg2k2/luci.git^28d501c9e9dbc88f332a743ae46c104a1edb368d
+src-git routing https://git.openwrt.org/feed/routing.git^519acc39b13a55272937b13dee6c837c9dba1a8d
 src-git telephony https://git.openwrt.org/feed/telephony.git^06feffc2c154993f555b43756ef7db6dd7e58225
 src-git video https://github.com/openwrt/video.git^55ed35b106afe87ce287fc5362509460d395a80f
 # Verizon CR1000A: MXL3711 MoCA 2.5G PHY driver + firmware, and its LuCI status app.
