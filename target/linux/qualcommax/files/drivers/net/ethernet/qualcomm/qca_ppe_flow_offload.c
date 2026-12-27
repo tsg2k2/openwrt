@@ -6283,7 +6283,10 @@ module_param_cb(l2_dl_stats, &ppe_l2_stats_ops, NULL, 0444);
  * them are kept here: the pair's own lifetime (the firmware's per-slot hit counters; idle
  * PPE_L2P_IDLE_MS -> disarmed, the next frame is an exception again and re-arms it), and
  * the source client's fdb entry, marked externally learned while any pair of it is live --
- * the bridge would age it out after 300 s, and with it the downlink steer (step 1).
+ * the bridge would age it out after 300 s, and with it the downlink steer (step 1). A
+ * disarmed pair keeps the entry until the bridge's own ageing time has passed since the
+ * client's last frame, as the bridge would have: a client that only listens for a while
+ * keeps its entry, and its downlink is neither flooded nor taken off the steer.
  */
 #define PPE_L2P_PAIRS		256
 #define PPE_L2P_IDLE_MS		30000
@@ -6383,6 +6386,21 @@ static bool ppe_l2p_src_shared(const struct ppe_l2_pair *pr)
 			return true;
 	}
 	return false;
+}
+
+/* How long the bridge keeps an entry it learned itself: the source client's bridge. */
+static unsigned long ppe_l2p_ageing(const struct ppe_l2_pair *pr)
+{
+	unsigned long t = 300 * HZ;
+	struct net_device *vif, *br;
+
+	rcu_read_lock();
+	vif = dev_get_by_index_rcu(pr->net, pr->vif_ifindex);
+	br = vif ? netdev_master_upper_dev_get_rcu(vif) : NULL;
+	if (br && netif_is_bridge_master(br))
+		t = clock_t_to_jiffies(br_get_ageing_time(br));
+	rcu_read_unlock();
+	return max(t, msecs_to_jiffies(PPE_L2P_IDLE_MS));
 }
 
 static void ppe_l2p_free(struct qca_ppe_priv *priv, struct ppe_l2_pair *pr)
@@ -6491,7 +6509,7 @@ static void ppe_l2p_work(struct work_struct *work)
 {
 	struct ppe_l2p_event *ev = container_of(work, struct ppe_l2p_event, work);
 	struct qca_ppe_priv *priv = ev->priv;
-	struct ppe_l2_pair *pr = NULL, *slot = NULL;
+	struct ppe_l2_pair *pr = NULL, *slot = NULL, *idle = NULL;
 	struct net_device *in, *out;
 	u32 eg = 0;
 	bool ok;
@@ -6521,6 +6539,13 @@ static void ppe_l2p_work(struct work_struct *work)
 			pr = e;
 			break;
 		}
+		if (!e->fp.nf.armed && (!idle || time_before(e->active, idle->active)))
+			idle = e;
+	}
+	if (!pr && !slot && idle) {
+		/* full: the pair that has been out of the flow set longest makes room */
+		ppe_l2p_free(priv, idle);
+		slot = idle;
 	}
 	if (!pr) {
 		if (!slot) {
@@ -6619,10 +6644,22 @@ static void ppe_l2p_age(struct work_struct *work)
 			pr->hits = h;
 			pr->active = jiffies;
 		}
-		if (time_after(jiffies, pr->active + msecs_to_jiffies(PPE_L2P_IDLE_MS)) ||
-		    !READ_ONCE(l2_ul)) {
+		if (!READ_ONCE(l2_ul)) {
 			ppe_l2p_expired++;
 			ppe_l2p_free(priv, pr);
+			continue;
+		}
+		if (time_after(jiffies, pr->active + msecs_to_jiffies(PPE_L2P_IDLE_MS))) {
+			/* idle: out of the flow set now; the client's entry goes when the
+			 * bridge would have aged it out
+			 */
+			if (pr->fp.nf.armed) {
+				ppe_l2p_expired++;
+				ppe_fp_disarm(&pr->fp);
+			}
+			if (!pr->extlearn ||
+			    time_after(jiffies, pr->active + ppe_l2p_ageing(pr)))
+				ppe_l2p_free(priv, pr);
 			continue;
 		}
 		rcu_read_lock();
