@@ -1,0 +1,179 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] net: dsa: rtl_otto: a port STP blocks leaves its bridge's VLANs
+
+The port matrix holds a port in an STP state other than forwarding apart
+from the other ports, but not from the host. A frame the bridge floods is
+one frame from the CPU port in the bridge's VLAN, and the switch sent it
+out of every member, the blocked port included: with a loop through a
+blocked port (two cables to one switch, a coax path next to a Wi-Fi
+backhaul) every broadcast from the host or from a Wi-Fi client went round.
+
+A blocked port now leaves the VLANs of its bridge, which the egress filter
+of every port under the 802.1Q tagger enforces, and joins them again when
+it forwards. It stays in its own VLAN, where its BPDUs are sent, and takes
+frames of any VLAN on ingress meanwhile: they reach the host only.
+
+---
+diff --git a/dsa/otto_dsa.c b/dsa/otto_dsa.c
+index d71a8ff..64d99ed 100644
+--- a/dsa/otto_dsa.c
++++ b/dsa/otto_dsa.c
+@@ -428,7 +428,10 @@ void otto_dsa_stp_soft_state(struct otto_dsa_priv *priv, int port, u8 state)
+ 
+ 	if (blocked == p->stp_blocked && nolearn == p->stp_nolearn)
+ 		return;
+-	p->stp_blocked = blocked;
++	if (blocked != p->stp_blocked) {
++		p->stp_blocked = blocked;
++		otto_vlan_port_stp_hold(priv, port, blocked);
++	}
+ 	p->stp_nolearn = nolearn;
+ 	if (!(p->cached_flags & BR_PORT_LOCKED))
+ 		otto_l2_port_set_salrn(priv, port,
+@@ -643,11 +646,20 @@ static int otto_dsa_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
+ 	if (info.untagged_ports & ~info.member_ports)
+ 		info.untagged_ports = 0;
+ 
+-	info.member_ports |= BIT_ULL(port);
+-	if (flags & BRIDGE_VLAN_INFO_UNTAGGED)
+-		info.untagged_ports |= BIT_ULL(port);
+-	else
++	/* a port STP blocks joins its bridge's VLAN when it forwards again
++	 * (otto_vlan_port_stp_hold()); its own VLAN it is always in
++	 */
++	if (port < priv->r->cpu_port && priv->ports[port].stp_blocked &&
++	    vid != dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port))) {
++		info.member_ports &= ~BIT_ULL(port);
+ 		info.untagged_ports &= ~BIT_ULL(port);
++	} else {
++		info.member_ports |= BIT_ULL(port);
++		if (flags & BRIDGE_VLAN_INFO_UNTAGGED)
++			info.untagged_ports |= BIT_ULL(port);
++		else
++			info.untagged_ports &= ~BIT_ULL(port);
++	}
+ 
+ 	priv->vlan->set_untagged(vid, info.untagged_ports);
+ 	priv->vlan->set_tagged(vid, &info);
+diff --git a/dsa/otto_vlan.c b/dsa/otto_vlan.c
+index fe636d5..75c2e9f 100644
+--- a/dsa/otto_vlan.c
++++ b/dsa/otto_vlan.c
+@@ -1239,6 +1239,73 @@ static void otto_vlan_931x_port_pvid_set(struct otto_dsa_priv *priv, int port, u
+ 			  GENMASK(27, 0), val);
+ }
+ 
++#ifdef CONFIG_NET_DSA_RTL83XX_EXTERNAL_SPI
++static void otto_vlan_port_stp_member(struct otto_dsa_priv *priv, int port, u16 vid,
++				      bool member, bool untagged)
++{
++	struct otto_vlan_info info;
++
++	priv->vlan->tables_read(vid, &info);
++	if (member) {
++		info.member_ports |= BIT_ULL(port);
++		if (untagged)
++			info.untagged_ports |= BIT_ULL(port);
++	} else {
++		if (!(info.member_ports & BIT_ULL(port)))
++			return;
++		info.member_ports &= ~BIT_ULL(port);
++		info.untagged_ports &= ~BIT_ULL(port);
++	}
++	priv->vlan->set_untagged(vid, info.untagged_ports);
++	priv->vlan->set_tagged(vid, &info);
++}
++
++/*
++ * The port matrix holds a port that STP blocks apart from the other ports
++ * (otto_dsa_stp_soft_state()), but not from the host: a frame the bridge
++ * floods is one frame from the CPU port in the bridge's VLAN, and the switch
++ * sent it out of every member, the blocked port too. Under the 802.1Q tagger
++ * every user port filters on egress, so a blocked port leaves the VLANs of its
++ * bridge and takes them back when it forwards again. It stays in its own
++ * VLAN, in which the tagger sends its BPDUs, and it accepts frames of any
++ * VLAN meanwhile: the matrix lets them reach the host only.
++ * Caller holds reg_mutex.
++ */
++void otto_vlan_port_stp_hold(struct otto_dsa_priv *priv, int port, bool hold)
++{
++	struct dsa_port *dp = dsa_to_port(priv->ds, port);
++	struct otto_dsa_port *p = &priv->ports[port];
++	DECLARE_BITMAP(untagged, VLAN_N_VID);
++	DECLARE_BITMAP(vids, VLAN_N_VID);
++	struct bridge_vlan_info v;
++	unsigned int vid;
++
++	if (priv->tag_proto != DSA_TAG_PROTO_RTL_OTTO_8021Q || !dsa_port_is_user(dp))
++		return;
++
++	if (p->pvid_8021q && p->pvid_8021q != dsa_tag_8021q_standalone_vid(dp))
++		otto_vlan_port_stp_member(priv, port, p->pvid_8021q, !hold, true);
++
++	/* the bridge's own VLANs: read first, the table access sleeps */
++	bitmap_zero(vids, VLAN_N_VID);
++	bitmap_zero(untagged, VLAN_N_VID);
++	rcu_read_lock();
++	for (vid = 1; vid < OTTO_VLAN_RSV_START; vid++) {
++		if (br_vlan_get_info_rcu(dp->user, vid, &v))
++			continue;
++		__set_bit(vid, vids);
++		if (!p->vlan_filtering || (v.flags & BRIDGE_VLAN_INFO_UNTAGGED))
++			__set_bit(vid, untagged);
++	}
++	rcu_read_unlock();
++	for_each_set_bit(vid, vids, VLAN_N_VID)
++		otto_vlan_port_stp_member(priv, port, vid, !hold, test_bit(vid, untagged));
++
++	otto_vlan_set_igr_filter(priv, port,
++				 p->vlan_filtering && !hold ? IGR_DROP : IGR_FORWARD);
++}
++#endif
++
+ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
+ 			     bool vlan_filtering,
+ 			     struct netlink_ext_ack *extack)
+@@ -1258,7 +1325,9 @@ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
+ 		 * The Egress filter used 1 bit per state (0: DISABLED, 1: ENABLED)
+ 		 */
+ 		if (port != priv->r->cpu_port) {
+-			otto_vlan_set_igr_filter(priv, port, IGR_DROP);
++			/* a port STP blocks: see otto_vlan_port_stp_hold() */
++			otto_vlan_set_igr_filter(priv, port, priv->ports[port].stp_blocked ?
++						 IGR_FORWARD : IGR_DROP);
+ 			priv->vlan->set_egr_filter(priv, port, EGR_ENABLE);
+ 		} else {
+ 			otto_vlan_set_igr_filter(priv, port, IGR_TRAP);
+@@ -1420,7 +1489,9 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 	/* sanitize untagged_ports - must be a subset */
+ 	info.untagged_ports &= info.member_ports;
+ 
+-	info.member_ports |= BIT_ULL(port);
++	/* a port STP blocks joins when it forwards: otto_vlan_port_stp_hold() */
++	if (!priv->ports[port].stp_blocked)
++		info.member_ports |= BIT_ULL(port);
+ 	if (port != priv->r->cpu_port)
+ 		info.member_ports |= BIT_ULL(priv->r->cpu_port);
+ 	if (priv->tag_proto == DSA_TAG_PROTO_RTL_OTTO_8021Q &&
+@@ -1434,7 +1505,8 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
+ 		 */
+ 		info.untagged_ports &= ~BIT_ULL(priv->r->cpu_port);
+ 		if (port != priv->r->cpu_port) {
+-			if (vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED)
++			if ((vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED) &&
++			    !priv->ports[port].stp_blocked)
+ 				info.untagged_ports |= BIT_ULL(port);
+ 			else
+ 				info.untagged_ports &= ~BIT_ULL(port);
+diff --git a/dsa/otto_vlan.h b/dsa/otto_vlan.h
+index 60c35cf..b0868b1 100644
+--- a/dsa/otto_vlan.h
++++ b/dsa/otto_vlan.h
+@@ -134,6 +134,7 @@ void otto_vlan_bridge_vid_put(struct otto_dsa_priv *priv, unsigned int num);
+ void otto_vlan_setup(struct otto_dsa_priv *priv);
+ void otto_vlan_port_commit_tags(struct otto_dsa_priv *priv, int port);
+ void otto_vlan_port_commit_pvid(struct otto_dsa_priv *priv, int port);
++void otto_vlan_port_stp_hold(struct otto_dsa_priv *priv, int port, bool hold);
+ bool otto_vlan_has_other_bridge(struct dsa_switch *ds, u64 members,
+ 				const struct net_device *bridge);
+ int otto_vlan_port_filtering(struct dsa_switch *ds, int port, bool vlan_filtering,
