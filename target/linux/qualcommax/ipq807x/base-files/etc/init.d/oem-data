@@ -49,6 +49,9 @@ start() {
 	[ -e "/dev/mapper/$MAPPER" ] && return 0
 
 	part=$(data_partdev) || return 0
+	# an installed image has made the partition plain ext4 on its first boot
+	# (99-cr1000a-storage); the stock container is still there on a boot from RAM
+	[ "$(dd if=/dev/$part bs=6 count=1 2>/dev/null | hexdump -v -e '6/1 "%02x"')" = 4c554b53babe ] || return 0
 	unlock_and_mount "$part" &
 }
 
