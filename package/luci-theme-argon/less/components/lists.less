@@ -104,7 +104,6 @@
       font-size: .875rem;
       line-height: 1.5rem;
 
-      color: var(--muted-text);
       border: 1px solid var(--control-border);
       // The join follows the list's UI direction, even for LTR data inputs.
       border-radius: var(--radius-control) 0 0 var(--radius-control);
@@ -151,9 +150,9 @@
       font-weight: normal;
       font-size: 1.2rem;
 
-      color: var(--accent-text);
-      background-color: var(--primary);
-      border: 1px solid var(--primary);
+      color: var(--primary-button-text);
+      background-color: var(--primary-button-bg);
+      border: 1px solid var(--primary-button-bg);
     }
 
     &:not([ondrop]) {
@@ -233,18 +232,6 @@
 
 .cbi-button-apply>ul.preview {
   display: none;
-
-  li {
-    color: var(--accent-text);
-  }
-
-}
-
-.cbi-button-apply>ul:first-child {
-  li {
-    color: var(--accent-text);
-  }
-
 }
 
 .cbi-dropdown>.open {
@@ -393,10 +380,6 @@
 
 .cbi-dropdown[open]>ul.dropdown>li .hide-close {
   display: initial;
-}
-
-.cbi-dropdown.cbi-button-positive>ul:not(.dropdown)>li[display="0"] {
-  color: var(--accent-text);
 }
 
 .cbi-dropdown[disabled] {

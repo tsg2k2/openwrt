@@ -30,6 +30,14 @@ msgstr "Een HEX-kleur (standaard: #5e72e4)."
 msgid "Action"
 msgstr "Actie"
 
+#: htdocs/luci-static/resources/view/argon-config.js:170
+msgid "Admin page glass effect"
+msgstr "Glas-effect van beheerpagina's"
+
+#: htdocs/luci-static/resources/view/argon-config.js:166
+msgid "Admin page wallpaper"
+msgstr "Achtergrond van beheerpagina's"
+
 #: htdocs/luci-static/resources/argon/branding.js:62
 msgid "Another update is running. Please try again."
 msgstr "Er wordt al een update uitgevoerd. Probeer het later opnieuw."
@@ -70,6 +78,10 @@ msgstr "Browserpictogram"
 msgid "Built-in"
 msgstr "Ingebouwd"
 
+#: htdocs/luci-static/resources/view/argon-config.js:215
+msgid "Buttons"
+msgstr "Knoppen"
+
 #: htdocs/luci-static/resources/view/argon-config.js:122
 msgid "Centered card"
 msgstr "Gecentreerde kaart"
@@ -81,6 +93,10 @@ msgstr "Wijzigingen worden direct toegepast. Herlaad geopende pagina’s om hun 
 #: htdocs/luci-static/resources/view/argon-config.js:121
 msgid "Classic sidebar"
 msgstr "Klassieke zijbalk"
+
+#: htdocs/luci-static/resources/view/argon-config.js:207
+msgid "Corner radius"
+msgstr "Hoekradius"
 
 #: htdocs/luci-static/resources/view/argon-config.js:210
 #: htdocs/luci-static/resources/view/argon-config.js:229
@@ -103,6 +119,10 @@ msgstr "Kleuren voor donkere modus"
 #: htdocs/luci-static/resources/view/argon-config.js:226
 msgid "Dark mode login panel"
 msgstr "Aanmeldpaneel in donkere modus"
+
+#: htdocs/luci-static/resources/view/argon-config.js:214
+msgid "Default"
+msgstr "Standaard"
 
 #: htdocs/luci-static/resources/argon-sshkeys.js:33
 #: htdocs/luci-static/resources/view/argon-config.js:338
@@ -273,6 +293,10 @@ msgstr "Themamodus opslaan…"
 msgid "Size"
 msgstr "Grootte"
 
+#: htdocs/luci-static/resources/view/argon-config.js:208
+msgid "Square corners"
+msgstr "Rechte hoeken"
+
 #: htdocs/luci-static/resources/view/argon-config.js:116
 msgid "Theme configuration"
 msgstr "Thema-instellingen"
@@ -299,6 +323,10 @@ msgstr "Navigatie tonen of verbergen"
 #: htdocs/luci-static/resources/argon-overview.js:33
 msgid "Transmitted bytes"
 msgstr "Verzonden bytes"
+
+#: htdocs/luci-static/resources/view/argon-config.js:171
+msgid "Turning this off also hides the admin wallpaper and restores the default admin appearance."
+msgstr "Als u dit uitschakelt, wordt ook de achtergrond van de beheerpagina’s verborgen en wordt de standaardweergave van het beheer hersteld."
 
 #: htdocs/luci-static/resources/argon/branding.js:110
 msgid "Unable to load custom branding. Reload this page or reinstall the theme."
@@ -548,3 +576,11 @@ msgstr "Achtergrondvideo pauzeren"
 #: ucode/template/themes/argon/header.ut
 msgid "Skip to content"
 msgstr "Naar inhoud springen"
+
+#: ucode/template/themes/argon/header.ut:46
+msgid "Close"
+msgstr "Sluiten"
+
+#: ucode/template/themes/argon/header.ut:43
+msgid "Navigation"
+msgstr "Navigatie"

@@ -35,13 +35,13 @@ It also supports automatic and manual switching between light and dark modes.
 
 </div>
 
-## What's new in 3.1
+## What's new in 3.2
 
-- **Online theme updates.** Check stable releases and install with the firmware's native APK or OPKG, preserving Argon settings and verifying package SHA256 and size.
-- **Layout fixes.** Improve dashboard actions, overview layouts, dynamic lists and custom IP/MAC inputs across narrow screens, light/dark modes and RTL layouts.
-- **Compatibility improvements.** Improve compatibility with stable OpenWrt firmware.
+- Admin pages can use a local or online wallpaper. The glass effect has its own switch.
+- Sign-in loads a smaller stylesheet. Online wallpapers refresh in the background and fall back to your local media if the image fails.
+- Keyboard navigation, high-contrast controls and wireless details work better on small screens.
 
-Users on v3.0.0 or earlier must install v3.1.3 manually once to get online updates. Users on v3.1.0 or later can upgrade through Theme updates. See the [release notes](RELEASE.md).
+From v3.1.0 or later, open **System → Argon Config → Theme updates**, select **Check for updates**, then **Update now**. On v3.0.0 or earlier, install v3.2.3 manually once to enable future online updates. See the [release notes](RELEASE.md).
 
 ## 3.0 highlights
 
@@ -62,6 +62,8 @@ Users on v3.0.0 or earlier must install v3.1.3 manually once to get online updat
 | APK v3 (`apk-tools 3.x`) | `.apk` | `apk add --allow-untrusted ./luci-theme-argon-*.apk` |
 
 Run `opkg update` or `apk update` first. APK v2 cannot read these APK packages; keep your firmware's native package manager.
+
+**For Argon 3.1.3 through 3.2.3 on OpenWrt 25.12**, run `apk add uclient-fetch` after `apk update` succeeds and before installing the theme. Even if `uclient-fetch` is already installed, this marks it as explicitly requested so apk keeps it while downloading `wget-ssl` ([#761](https://github.com/jerrykuku/luci-theme-argon/issues/761)).
 
 For translations, install the matching `luci-i18n-argon-config-<language>` package from the same release and in the same format.
 
@@ -95,7 +97,11 @@ The first command replaces the old plugin with the empty migration package. The 
 
 Open **System → Argon Config** for login layouts, colors, glass effects, wallpapers and branding. The header's appearance button switches between **Light mode**, **Dark mode** and **Follow system**; the choice also applies to the login page.
 
-Local image and video backgrounds are supported, along with Bing, Unsplash and Wallhaven wallpapers. Unsplash requires an API access key. Browser icons and login logos accept PNG files, 16–1024 pixels per side, up to 1 MiB; browser icons must be square.
+**Corner radius** scales the rounding of buttons, cards and dialogs together. Select **0% (Square corners)** for sharp edges or **100% (Default)** to restore the original proportions. Preview the change on the settings page, then save to apply it to the admin and login pages.
+
+Local image and video backgrounds are supported, along with Bing, Unsplash and Wallhaven wallpapers. Unsplash requires an API access key, which is retained when you switch providers. On the first visit with an empty wallpaper cache, the page shows a local background while the router fetches the online image URL for subsequent visits. Browser icons and login logos accept PNG files, 16–1024 pixels per side, up to 1 MiB; browser icons must be square.
+
+On upgrade, an old shared key is migrated to `unsplash_api_key` when the configured source is Unsplash or an Unsplash collection. Otherwise the old value is kept locally as `legacy_wallpaper_api_key`. Confirm which service issued it before re-entering it. Tagged Wallhaven sources configured through UCI use `wallhaven_api_key`.
 
 Under **Theme updates**, check the latest stable release, read its release notes and download the package matching your firmware's package manager.
 

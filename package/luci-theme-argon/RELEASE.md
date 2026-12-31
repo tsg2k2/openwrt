@@ -1,5 +1,119 @@
 # Update log for master branch
 
+## v3.2.3 [ 2026.12.22 ]
+
+### 更新内容
+
+- 在 **系统 → Argon 主题设置** 中新增五档界面圆角，可从直角调至默认圆角的两倍，并实时预览效果（[#758](https://github.com/jerrykuku/luci-theme-argon/issues/758)）。
+- 修复部分手机浏览器在系统暗色、Argon 亮色时自动压暗登录页和后台的问题（[#760](https://github.com/jerrykuku/luci-theme-argon/issues/760)）。
+- 修复部分固件的 BusyBox `flock` 不支持等待参数，导致无法检查更新的问题（[#759](https://github.com/jerrykuku/luci-theme-argon/issues/759)）。
+- 修复 Safari 中实时连接列表刷新时跳回顶部的问题（[#757](https://github.com/jerrykuku/luci-theme-argon/issues/757)）。
+- 侧栏会根据可用宽度调整长主机名的字号。修复主机名中连字符不显示的问题，亮色登录页改用常规字重和主题色显示主机名（[#574](https://github.com/jerrykuku/luci-theme-argon/issues/574)、[#754](https://github.com/jerrykuku/luci-theme-argon/issues/754)、[#756](https://github.com/jerrykuku/luci-theme-argon/issues/756)）。
+- 为禁用的表单字段加上虚线边框和独立底色，用斜体区分提示文字和已填入的值（[#755](https://github.com/jerrykuku/luci-theme-argon/issues/755)）。
+- 改善暗色模式下网络接口和防火墙自定义区域标签的可读性（[#205](https://github.com/jerrykuku/luci-theme-argon/issues/205)、[#554](https://github.com/jerrykuku/luci-theme-argon/issues/554)）。
+- 按钮和选中项保留设定的主题色，文字保持白色。若文字不够清晰，请选择较深的主题色（[#753](https://github.com/jerrykuku/luci-theme-argon/issues/753)）。
+- 在提供软件包更新时间的 LuCI 版本中，升级软件包后浏览器会重新加载脚本和翻译，避免沿用旧缓存（[#648](https://github.com/jerrykuku/luci-theme-argon/issues/648)）。
+
+### What changed
+
+- Preview five corner radius settings in **System → Argon Config**, from square corners to twice the default radius ([#758](https://github.com/jerrykuku/luci-theme-argon/issues/758)).
+- Prevent mobile browsers from darkening the login page and admin interface when the system uses dark mode and Argon uses light mode ([#760](https://github.com/jerrykuku/luci-theme-argon/issues/760)).
+- Restore update checks on firmware that ships BusyBox `flock` without the wait option ([#759](https://github.com/jerrykuku/luci-theme-argon/issues/759)).
+- Keep the scroll position in Safari when the real-time connections table refreshes ([#757](https://github.com/jerrykuku/luci-theme-argon/issues/757)).
+- Fit long hostnames to the sidebar and restore missing hyphens. The light login page now shows the hostname in regular weight and the theme color ([#574](https://github.com/jerrykuku/luci-theme-argon/issues/574), [#754](https://github.com/jerrykuku/luci-theme-argon/issues/754), [#756](https://github.com/jerrykuku/luci-theme-argon/issues/756)).
+- Give disabled fields a dashed border and a distinct background. Italic placeholders make hints easier to distinguish from entered values ([#755](https://github.com/jerrykuku/luci-theme-argon/issues/755)).
+- Improve the contrast of custom zone labels on the network interfaces and firewall pages in dark mode ([#205](https://github.com/jerrykuku/luci-theme-argon/issues/205), [#554](https://github.com/jerrykuku/luci-theme-argon/issues/554)).
+- Keep the selected accent color behind white text on buttons and selected items. Choose a darker accent if the text is hard to read ([#753](https://github.com/jerrykuku/luci-theme-argon/issues/753)).
+- Refresh cached scripts and translations after package upgrades on LuCI versions that expose the package update time ([#648](https://github.com/jerrykuku/luci-theme-argon/issues/648)).
+
+使用 v3.1.0 或更高版本的用户可在 **系统 → Argon 主题设置 → 主题更新** 中检查并安装本版。
+
+From v3.1.0 or later, open **System → Argon Config → Theme updates** to check for and install this release.
+
+[中文安装说明](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.3/README_ZH.md#安装) · [English installation guide](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.3/README.md#install)
+
+
+**Full Changelog**: https://github.com/jerrykuku/luci-theme-argon/compare/v3.2.2...v3.2.3
+
+## v3.2.2 [ 2026.12.14 ]
+
+### 更新内容
+
+- 恢复手机端页眉和侧栏选中项的白色文字与图标。使用较浅的主题色时，自动加深背景以保持文字清晰（[#751](https://github.com/jerrykuku/luci-theme-argon/issues/751)）。
+- 修复手机端状态总览中 NSS 负载和温度读数被截断的问题。空间不足时，最小值、平均值和最大值分行显示，每个标签与对应数值保持在一起（[#752](https://github.com/jerrykuku/luci-theme-argon/issues/752)）。
+- 修复浅色模式下 OpenClash 主按钮和选中标签页显示黑字的问题，统一使用白色文字（[#753](https://github.com/jerrykuku/luci-theme-argon/issues/753)）。
+
+### What changed
+
+- Restore white text and icons in the mobile header and on selected sidebar items. Light accent backgrounds now darken automatically to keep text readable ([#751](https://github.com/jerrykuku/luci-theme-argon/issues/751)).
+- Prevent NSS load and temperature readings from being clipped on narrow screens. The status overview now puts minimum, average and maximum readings on separate lines when space is limited, keeping each label with its value ([#752](https://github.com/jerrykuku/luci-theme-argon/issues/752)).
+- Restore white text on OpenClash primary buttons and selected tabs in light mode ([#753](https://github.com/jerrykuku/luci-theme-argon/issues/753)).
+
+使用 v3.1.0 或更高版本的用户可在 **系统 → Argon 主题设置 → 主题更新** 中检查并安装本版。
+
+From v3.1.0 or later, open **System → Argon Config → Theme updates** to check for and install this release.
+
+[中文安装说明](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.2/README_ZH.md#安装) · [English installation guide](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.2/README.md#install)
+
+
+**Full Changelog**: https://github.com/jerrykuku/luci-theme-argon/compare/v3.2.1...v3.2.2
+
+## v3.2.1 [ 2026.12.08 ]
+
+### 更新内容
+
+- 改善后台加载时的侧栏布局，恢复默认主题色下侧栏高亮项的文字和图标颜色（[#746](https://github.com/jerrykuku/luci-theme-argon/issues/746)）。
+- 恢复默认主按钮的白色文字，并提高文字对比度（[#747](https://github.com/jerrykuku/luci-theme-argon/issues/747)）。
+- 恢复旧版表单内容与「保存并应用」「保存」「重置」按钮之间的间距（[#749](https://github.com/jerrykuku/luci-theme-argon/issues/749)）。
+- 修复点击仪表盘后按键时出现的整页焦点边框，补齐 ShadowsocksR 状态页的行距和留白（[#750](https://github.com/jerrykuku/luci-theme-argon/issues/750)）。
+
+### What changed
+
+- Stabilize the sidebar layout during page load and restore the default highlight colors for sidebar text and icons ([#746](https://github.com/jerrykuku/luci-theme-argon/issues/746)).
+- Restore white text on default primary buttons and improve text contrast ([#747](https://github.com/jerrykuku/luci-theme-argon/issues/747)).
+- Restore spacing between legacy forms and their Save & Apply, Save, and Reset buttons ([#749](https://github.com/jerrykuku/luci-theme-argon/issues/749)).
+- Remove the page-wide focus outline that appeared after clicking the dashboard and pressing a key, and restore spacing on the ShadowsocksR status page ([#750](https://github.com/jerrykuku/luci-theme-argon/issues/750)).
+
+从 v3.1.0 及以上版本，可在 **系统 → Argon 主题设置 → 主题更新** 中检查并安装本版。
+
+From v3.1.0 or later, open **System → Argon Config → Theme updates** to check for and install this release.
+
+[中文安装说明](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.1/README_ZH.md#安装) · [English installation guide](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.1/README.md#install)
+
+
+**Full Changelog**: https://github.com/jerrykuku/luci-theme-argon/compare/v3.2.0...v3.2.1
+
+## v3.2.0 [ 2026.11.24 ]
+
+### 更新内容
+
+- 后台页面可使用图片或视频壁纸，并可单独切换毛玻璃效果。默认保留原有后台外观。
+- 登录页只加载所需样式，在线壁纸在后台刷新。图片源不可用时，自动回到上传的本地图片或视频。
+- 改善小屏无线详情、侧栏键盘导航、强制颜色模式和自定义主题色的文字对比度。升级后浏览器会获取新版主题脚本和样式。
+- Unsplash 与 Wallhaven 分别保存密钥。原先使用 Unsplash 的配置会自动迁移。归属不明的旧密钥保留在本地 `legacy_wallpaper_api_key`，Wallhaven 标签源使用 `wallhaven_api_key`。
+
+### What changed
+
+- Use image or video wallpapers on admin pages and toggle the glass effect independently. Existing admin layouts keep their default appearance.
+- Load only the styles needed for sign-in and refresh online wallpapers in the background. Failed image requests fall back to an uploaded image or video.
+- Improve narrow-screen wireless details, keyboard navigation, forced colors and text contrast with custom theme colors. Browsers refresh Argon scripts and styles after upgrades.
+- Store Unsplash and Wallhaven keys separately. Existing Unsplash configurations migrate automatically. Unassigned keys stay local in `legacy_wallpaper_api_key`. Tagged Wallhaven sources use `wallhaven_api_key`.
+
+从 v3.1.0 及以上版本，可在 **系统 → Argon 主题设置 → 主题更新** 中检查并安装本版。
+
+From v3.1.0 or later, open **System → Argon Config → Theme updates** to check for and install this release.
+
+[中文安装说明](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.0/README_ZH.md#安装) · [English installation guide](https://github.com/jerrykuku/luci-theme-argon/blob/v3.2.0/README.md#install)
+
+
+### What's Changed
+* feat(ui): background image by @Sn0wo2 in https://github.com/jerrykuku/luci-theme-argon/pull/744
+
+### New Contributors
+* @Sn0wo2 made their first contribution in https://github.com/jerrykuku/luci-theme-argon/pull/744
+
+**Full Changelog**: https://github.com/jerrykuku/luci-theme-argon/compare/v3.1.4...v3.2.0
+
 ## v3.1.4 [ 2026.11.13 ]
 
 - Fix inline alerts obscuring dropdowns and clipped dropdown options in tables (#740, #741).

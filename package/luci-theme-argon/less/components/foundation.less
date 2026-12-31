@@ -18,12 +18,6 @@ input,
   transition: box-shadow .15s ease;
 }
 
-@line-controls: ~':where(select, .cbi-dropdown, input:not([type="checkbox"], [type="radio"]))';
-/* the same line as the buttons, whatever the text size */
-@{line-controls} {
-  vertical-align: middle;
-}
-
 select {
   background-color: var(--select-bg);
   padding-inline-end: 2.5rem;

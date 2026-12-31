@@ -37,14 +37,19 @@
 
     // Sidebar Header
     .sidenav-header {
+        container-type: inline-size;
         padding: 1.5rem 0.5rem;
         text-align: center;
 
         .brand {
             display: block;
-            margin: 0 2rem;
             font-size: 1.8rem;
-            font-family: "TypoGraphica";
+            @supports (font-size: 1cqi) {
+                font-size: clamp(1rem, calc(99cqi / var(--hostname-ems, 1)), 1.8rem);
+            }
+            overflow-wrap: anywhere;
+            text-wrap: balance;
+            font-family: var(--font-family-brand);
             color: var(--sidebar-brand-color);
             text-decoration: none;
             text-align: center;
@@ -57,12 +62,31 @@
         }
     }
 
+    .sidebar-close {
+        display: none;
+    }
+
+    .nav > li > button.menu {
+        width: calc(100% - 1rem);
+        height: auto;
+        border: 0;
+        background: transparent;
+        color: var(--menu-color);
+        font: inherit;
+        text-align: start;
+    }
+
+    :is(.nav button, .sidebar-close):focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: -2px;
+    }
+
     // Navigation Menu
     .nav {
         margin-top: 0.5rem;
 
         // Top-level navigation links
-        &>li>a:first-child {
+        &>li>:is(a, button):first-child {
             display: block;
             position: relative;
             margin: 0.1rem 0.5rem;
@@ -74,12 +98,12 @@
 
             // Active state
             &.active {
-                color: var(--accent-text);
-                background: var(--primary);
+                color: var(--menu-highlight-text);
+                background: var(--accent-fill);
 
                 &::after {
                     transform: rotate(0deg);
-                    color: var(--accent-text);
+                    color: var(--menu-highlight-text);
                 }
             }
 
@@ -89,8 +113,8 @@
 
                 &:hover {
                     cursor: pointer;
-                    color: var(--accent-text);
-                    background: var(--primary);
+                    color: var(--menu-highlight-text);
+                    background: var(--accent-fill);
                 }
             }
 
@@ -115,7 +139,7 @@
             .menu-icon[data-icon="logout"] { color: var(--menu-icon-muted); }
 
             &.active .menu-icon {
-                color: var(--accent-text);
+                color: var(--menu-highlight-text);
             }
 
             @media (hover: hover) {
@@ -124,7 +148,7 @@
                 }
 
                 &:hover .menu-icon {
-                    color: var(--accent-text);
+                    color: var(--menu-highlight-text);
                 }
             }
         }
@@ -341,7 +365,7 @@ header {
     position: relative;
     width: 100%;
     padding: 0;
-    color: var(--text-on-accent);
+    color: var(--header-color);
 
     // Primary background modifier
     &.bg-primary {
@@ -385,7 +409,7 @@ header {
                 .showSide {
                     flex: 0 0 auto;
                     font-size: 1.4rem;
-                    color: var(--text-on-accent);
+                    color: var(--header-color);
                     border: 0;
                     background: none;
                     cursor: pointer;
@@ -409,8 +433,8 @@ header {
                     text-overflow: ellipsis;
                     white-space: nowrap;
                     font-size: 1.5rem;
-                    font-family: "TypoGraphica";
-                    color: var(--text-on-accent);
+                    font-family: var(--font-family-brand);
+                    color: var(--header-color);
                     text-decoration: none;
                     cursor: default;
                     vertical-align: text-bottom;
