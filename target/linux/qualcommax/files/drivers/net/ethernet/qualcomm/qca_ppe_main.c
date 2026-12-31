@@ -3586,7 +3586,6 @@ static const struct ppe_data ipq8074_ppe_data = {
 	.qm_total_buf		= 2000,
 	.qm_ceiling		= 400,
 	.qm_port_ceiling	= 1200,
-	.qm_port_weight		= 7,
 	.qm_green_max		= 250,
 	.num_flow_entries	= 4096,
 	.num_host_entries	= 6144,

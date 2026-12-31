@@ -1317,7 +1317,6 @@ struct ppe_data {
 	u16 qm_ceiling;
 	/* a user port's unicast queues when unshaped; 0 = as the others */
 	u16 qm_port_ceiling;
-	u8 qm_port_weight;
 	u16 qm_green_max;
 	u16 num_flow_entries;
 	u16 num_host_entries;

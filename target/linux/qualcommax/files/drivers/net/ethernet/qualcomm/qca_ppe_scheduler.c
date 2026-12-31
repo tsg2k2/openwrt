@@ -4,7 +4,9 @@
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/seq_file.h>
+#include <linux/sizes.h>
 #include <linux/string.h>
 #include <net/dcbnl.h>
 #include <net/flow_offload.h>
@@ -553,6 +555,10 @@ static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv)
 	       FIELD_PREP(PPE_AC_SHARED_CEILING, priv->data->qm_ceiling);
 }
 
+/* The most a queue of an unshaped user port holds, in KiB; 0 = by link speed */
+static ushort ppe_port_queue_kb;
+static struct qca_ppe_priv *ppe_sched_priv;
+
 static bool ppe_speed_is_deep(int speed)
 {
 	return !speed || speed >= SPEED_1000;
@@ -573,21 +579,30 @@ u32 ppe_ac_queue_default(struct qca_ppe_priv *priv, u32 queue)
 	const struct ppe_data *d = priv->data;
 	int i;
 
-	for (i = 0; d->qm_port_ceiling && i < ARRAY_SIZE(port_l0); i++) {
+	for (i = 0; i < ARRAY_SIZE(port_l0); i++) {
 		const struct port_l0_params *p = &port_l0[i];
+		u32 ceiling = 0;
 
 		if (queue < p->ucast_base ||
 		    queue >= p->ucast_base + p->ucast_count)
 			continue;
 
-		if (p->port != d->loopback_port &&
-		    ppe_speed_is_deep(READ_ONCE(priv->port_speed[p->port])))
-			return PPE_AC_EN | PPE_AC_FORCE_AC_EN |
-			       PPE_AC_SHARED_DYNAMIC |
-			       FIELD_PREP(PPE_AC_SHARED_WEIGHT,
-					  d->qm_port_weight) |
-			       FIELD_PREP(PPE_AC_SHARED_CEILING,
-					  d->qm_port_ceiling);
+		if (p->port == d->loopback_port)
+			break;
+
+		if (ppe_port_queue_kb)
+			ceiling = min_t(u32, ppe_port_queue_kb * SZ_1K /
+					PPE_BM_BUF_SIZE, d->qm_total_buf);
+		else if (ppe_speed_is_deep(READ_ONCE(priv->port_speed[p->port])))
+			ceiling = d->qm_port_ceiling;
+		if (!ceiling)
+			break;
+
+		return PPE_AC_EN | PPE_AC_FORCE_AC_EN |
+		       PPE_AC_SHARED_DYNAMIC |
+		       FIELD_PREP(PPE_AC_SHARED_WEIGHT,
+				  FIELD_MAX(PPE_AC_SHARED_WEIGHT)) |
+		       FIELD_PREP(PPE_AC_SHARED_CEILING, ceiling);
 	}
 
 	return ppe_ac_uni_default(priv);
@@ -2321,6 +2336,43 @@ void ppe_port_queue_speed_set(struct qca_ppe_priv *priv, int port, int speed)
 	__ppe_port_queue_limit_set(priv, port);
 	ppe_aqm_rebuild(priv);
 }
+
+static int ppe_port_queue_kb_set(const char *val, const struct kernel_param *kp)
+{
+	struct qca_ppe_priv *priv = ppe_sched_priv;
+	ushort kb;
+	int port, ret;
+
+	ret = kstrtou16(val, 0, &kb);
+	if (ret)
+		return ret;
+	/* a few full frames at the least, or the port carries nothing */
+	if (kb && kb < 16)
+		return -EINVAL;
+
+	if (!priv) {
+		ppe_port_queue_kb = kb;
+		return 0;
+	}
+
+	guard(mutex)(&priv->aqm.lock);
+
+	ppe_port_queue_kb = kb;
+	for (port = 1; port < PPE_NUM_PORTS; port++)
+		__ppe_port_queue_limit_set(priv, port);
+	ppe_aqm_rebuild(priv);
+
+	return 0;
+}
+
+static const struct kernel_param_ops ppe_port_queue_kb_ops = {
+	.set = ppe_port_queue_kb_set,
+	.get = param_get_ushort,
+};
+
+module_param_cb(port_queue_kb, &ppe_port_queue_kb_ops, &ppe_port_queue_kb, 0644);
+MODULE_PARM_DESC(port_queue_kb,
+		 "Most a queue of an unshaped port holds, in KiB (16 or more, 0 = by link speed)");
 
 static u64 ppe_aqm_control_law(u64 t, u32 count)
 {
@@ -4104,6 +4156,10 @@ void ppe_scheduler_unready(struct qca_ppe_priv *priv)
 /* The shaper goes with the driver, so the switch is left the way it was found. */
 void ppe_scheduler_exit(struct qca_ppe_priv *priv)
 {
+	kernel_param_lock(THIS_MODULE);
+	ppe_sched_priv = NULL;
+	kernel_param_unlock(THIS_MODULE);
+
 	if (!IS_ERR_OR_NULL(priv->aqm.task))
 		kthread_stop(priv->aqm.task);
 	ppe_cpu_port_dl_set(priv, 0);
@@ -4126,6 +4182,10 @@ void ppe_scheduler_init(struct qca_ppe_priv *priv)
 	priv->aqm.task = kthread_run(ppe_aqm_thread, priv, "ppe_aqm");
 	if (IS_ERR(priv->aqm.task))
 		dev_err(priv->ds.dev, "no AQM thread: %pe\n", priv->aqm.task);
+
+	kernel_param_lock(THIS_MODULE);
+	ppe_sched_priv = priv;
+	kernel_param_unlock(THIS_MODULE);
 }
 
 int ppe_scheduler_ready(struct qca_ppe_priv *priv)

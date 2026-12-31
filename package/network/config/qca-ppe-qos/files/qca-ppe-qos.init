@@ -440,6 +440,15 @@ apply() {
 		echo "$len" > "$PARAM_DIR/small_pkt_len"
 	fi
 
+	# How much a port may queue when SQM does not shape it.
+	config_get kb global port_queue_kb 0
+	if [ -w "$PARAM_DIR/port_queue_kb" ]; then
+		echo "$kb" > "$PARAM_DIR/port_queue_kb" 2>/dev/null || {
+			logger -t qca-ppe-qos "port_queue_kb '$kb' is not 0 or 16-500, automatic used"
+			echo 0 > "$PARAM_DIR/port_queue_kb"
+		}
+	fi
+
 	# The same policy, on the one egress the switch classifier cannot reach.
 	# A frame to a Wi-Fi client leaves by the CPU port and is then queued by
 	# mac80211, which picks its access category from skb->priority - a value
@@ -580,6 +589,7 @@ teardown() {
 	flush_filters
 	nft delete table inet qca_ppe_qos 2>/dev/null
 	[ -w "$PARAM_DIR/small_pkt_len" ] && echo 0 > "$PARAM_DIR/small_pkt_len"
+	[ -w "$PARAM_DIR/port_queue_kb" ] && echo 0 > "$PARAM_DIR/port_queue_kb"
 	command -v dcb >/dev/null &&
 		for dev in $(switch_ports); do
 			dcb app flush dev "$dev" dscp-prio 2>/dev/null
