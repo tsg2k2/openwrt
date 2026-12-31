@@ -3042,9 +3042,6 @@ body > .cbi-tooltip[style*="left:"][style*="top:"] {
   background-color: var(--label-bg);
   text-shadow: none;
 }
-.label.warning {
-  background-color: var(--warning-badge-bg);
-}
 label > input[type="checkbox"],
 label > input[type="radio"] {
   position: relative;
