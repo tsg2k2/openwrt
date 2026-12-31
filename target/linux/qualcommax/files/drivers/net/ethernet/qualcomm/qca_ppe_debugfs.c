@@ -439,7 +439,8 @@ static int ppe_queue_ac_show(struct seq_file *m, void *v)
 	seq_puts(m, "queue w0 en force dyn weight ceiling\n");
 	for (q = 0; q < 300; q++) {
 		regmap_read(priv->regmap, PPE_QM_AC_UNI_W0(q), &w0);
-		if (!(w0 & PPE_AC_FORCE_AC_EN) && q != 8)
+		/* one queue of each default is always listed */
+		if (w0 == ppe_ac_queue_default(priv, q) && q != 8 && q != 224)
 			continue;
 		seq_printf(m, "%-5u %08x %u %u %u %u %u\n", q, w0, !!(w0 & PPE_AC_EN),
 			   !!(w0 & PPE_AC_FORCE_AC_EN), !!(w0 & PPE_AC_SHARED_DYNAMIC),

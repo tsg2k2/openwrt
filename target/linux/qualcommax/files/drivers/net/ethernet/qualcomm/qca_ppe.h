@@ -1315,6 +1315,9 @@ struct ppe_data {
 	u16 bm_ceiling;
 	u16 qm_total_buf;
 	u16 qm_ceiling;
+	/* a user port's unicast queues when unshaped; 0 = as the others */
+	u16 qm_port_ceiling;
+	u8 qm_port_weight;
 	u16 qm_green_max;
 	u16 num_flow_entries;
 	u16 num_host_entries;
@@ -1868,6 +1871,7 @@ int ppe_port_qstats(struct qca_ppe_priv *priv, int port, u8 **names,
 int qca_ppe_setup_tc(struct dsa_switch *ds, int port, enum tc_setup_type type,
 		     void *type_data);
 int qca_ppe_devlink_sb_setup(struct dsa_switch *ds);
+u32 ppe_ac_queue_default(struct qca_ppe_priv *priv, u32 queue);
 u32 qca_ppe_queue_ac_set(struct qca_ppe_priv *priv, u32 queue, int dynamic,
 			 u32 weight, u32 ceiling);
 int qca_ppe_devlink_sb_pool_get(struct dsa_switch *ds, unsigned int sb_index,

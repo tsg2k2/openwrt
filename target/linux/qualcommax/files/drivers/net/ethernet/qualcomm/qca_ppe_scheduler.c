@@ -461,6 +461,26 @@ static const u8 port_queue_base[PPE_NUM_PORTS] = {
 	0, 144, 160, 176, 192, 208, 224, 240,
 };
 
+struct port_l0_params {
+	u16 ucast_base;
+	u8 ucast_count;
+	u16 mcast_base;
+	u8 mcast_count;
+	u8 sp_base;
+	u8 cdrr_base;
+	u8 port;
+};
+
+static const struct port_l0_params port_l0[] = {
+	{ 144, 16, 272, 4, 36,  48, 1 },
+	{ 160, 16, 276, 4, 40,  64, 2 },
+	{ 176, 16, 280, 4, 44,  80, 3 },
+	{ 192, 16, 284, 4, 48,  96, 4 },
+	{ 208, 16, 288, 4, 52, 112, 5 },
+	{ 224, 16, 292, 4, 56, 128, 6 },
+	{ 240, 16, 296, 1, 60, 144, 7 },
+};
+
 /* A unicast queue's admission control is four words that take effect on the
  * last one, so the whole entry goes back every time.
  */
@@ -504,8 +524,6 @@ static void ppe_ac_uni_set(struct qca_ppe_priv *priv, u32 queue, u32 w0)
 	ppe_ac_uni_write(priv, queue, w0);
 }
 
-static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv);
-
 /* debugfs queue_ac: one unicast queue's admission entry, as the dynamic default
  * or a forced limit (static, or a dynamic share of weight 0-7), for measuring
  * how deep a queue must be. Returns the word written.
@@ -516,7 +534,7 @@ u32 qca_ppe_queue_ac_set(struct qca_ppe_priv *priv, u32 queue, int dynamic,
 	u32 w0;
 
 	if (dynamic < 0)
-		w0 = ppe_ac_uni_default(priv);
+		w0 = ppe_ac_queue_default(priv, queue);
 	else
 		w0 = PPE_AC_EN | PPE_AC_FORCE_AC_EN |
 		     (dynamic ? PPE_AC_SHARED_DYNAMIC : 0) |
@@ -533,6 +551,36 @@ static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv)
 	return PPE_AC_EN | PPE_AC_SHARED_DYNAMIC |
 	       FIELD_PREP(PPE_AC_SHARED_WEIGHT, 4) |
 	       FIELD_PREP(PPE_AC_SHARED_CEILING, priv->data->qm_ceiling);
+}
+
+/* A user port is the bottleneck whenever its link is slower than the sender's,
+ * a gigabit WAN behind a 2.5G client being the common case, and the limit the
+ * other queues are given is under a millisecond of a gigabit. TCP loses its
+ * window to that: measured on IPQ8074 with a 1G WAN and 20 ms of RTT, one flow
+ * carries 115 Mbit/s and six 506. The largest dynamic share, up to 1200
+ * buffers as the in-kernel ppe driver has it, carries 519 and 903 for one
+ * millisecond more RTT, and being a share of what is free it still leaves room
+ * for the other ports.
+ */
+u32 ppe_ac_queue_default(struct qca_ppe_priv *priv, u32 queue)
+{
+	const struct ppe_data *d = priv->data;
+	int i;
+
+	for (i = 0; d->qm_port_ceiling && i < ARRAY_SIZE(port_l0); i++) {
+		const struct port_l0_params *p = &port_l0[i];
+
+		if (p->port != d->loopback_port && queue >= p->ucast_base &&
+		    queue < p->ucast_base + p->ucast_count)
+			return PPE_AC_EN | PPE_AC_FORCE_AC_EN |
+			       PPE_AC_SHARED_DYNAMIC |
+			       FIELD_PREP(PPE_AC_SHARED_WEIGHT,
+					  d->qm_port_weight) |
+			       FIELD_PREP(PPE_AC_SHARED_CEILING,
+					  d->qm_port_ceiling);
+	}
+
+	return ppe_ac_uni_default(priv);
 }
 
 static void ppe_qm_init(struct qca_ppe_priv *priv)
@@ -643,7 +691,7 @@ static void ppe_qm_init(struct qca_ppe_priv *priv)
 		ppe_qm_map_set(priv, PPE_QM_UCAST_IDX(1, i), 0, 0);
 
 	for (i = 0; i < PPE_L0_UCAST_QUEUES; i++)
-		ppe_ac_uni_set(priv, i, ppe_ac_uni_default(priv));
+		ppe_ac_uni_set(priv, i, ppe_ac_queue_default(priv, i));
 
 	/* A multicast queue's limit is a static threshold, not the unicast
 	 * queues' dynamic share, so its ceiling field carries the green
@@ -1131,26 +1179,6 @@ static void ppe_l0_entry_write(struct qca_ppe_priv *priv, const struct l0_cfg *c
 	regmap_write(priv->regmap, PPE_TM_L0_PORT_MAP(c->queue),
 		     FIELD_PREP(PPE_L0_PORT_NUM, c->port));
 }
-
-struct port_l0_params {
-	u16 ucast_base;
-	u8 ucast_count;
-	u16 mcast_base;
-	u8 mcast_count;
-	u8 sp_base;
-	u8 cdrr_base;
-	u8 port;
-};
-
-static const struct port_l0_params port_l0[] = {
-	{ 144, 16, 272, 4, 36,  48, 1 },
-	{ 160, 16, 276, 4, 40,  64, 2 },
-	{ 176, 16, 280, 4, 44,  80, 3 },
-	{ 192, 16, 284, 4, 48,  96, 4 },
-	{ 208, 16, 288, 4, 52, 112, 5 },
-	{ 224, 16, 292, 4, 56, 128, 6 },
-	{ 240, 16, 296, 1, 60, 144, 7 },
-};
 
 static const struct port_l0_params *ppe_port_l0(int port)
 {
@@ -1964,8 +1992,7 @@ static void __ppe_port_queue_limit_set(struct qca_ppe_priv *priv, int port)
 
 	w0 = sh->rate_bps ? ppe_ac_uni_static(priv, port, sh->rate_bps,
 					      sh->limit,
-					      priv->data->qm_ceiling) :
-			    ppe_ac_uni_default(priv);
+					      priv->data->qm_ceiling) : 0;
 
 	/* The CPU port owns every queue below the first user port's base, laid
 	 * out by l0_port0[] rather than port_l0[]. The band cpu_port_rate
@@ -1984,6 +2011,8 @@ static void __ppe_port_queue_limit_set(struct qca_ppe_priv *priv, int port)
 					       sh->limit /
 					       PPE_FLOW_SPREAD_QUEUES,
 					       priv->data->qm_ceiling);
+		else
+			w0 = def;
 
 		for (i = 0; i < port_l0[0].ucast_base; i++)
 			ppe_ac_uni_set(priv, i,
@@ -2033,7 +2062,7 @@ static void __ppe_port_queue_limit_set(struct qca_ppe_priv *priv, int port)
 
 	for (i = 0; i < p->ucast_count; i++) {
 		u64 rate = i < ARRAY_SIZE(sh->queue_rate) ? sh->queue_rate[i] : 0;
-		u32 w = w0;
+		u32 w = w0 ?: ppe_ac_queue_default(priv, p->ucast_base + i);
 
 		if (rate)
 			w = rate_grp ? ppe_ac_uni_shared(priv, rate_grp,
