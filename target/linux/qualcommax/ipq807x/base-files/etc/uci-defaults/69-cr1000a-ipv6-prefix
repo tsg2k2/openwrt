@@ -1,0 +1,17 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# odhcpd remembers the IPv6 prefixes it announced, so that after a restart it
+# can tell the LAN to stop using one the provider has replaced. Its default
+# directory is in RAM and does not survive the restart. The file is written
+# only when a prefix changes.
+case "$board" in
+verizon,cr1000a)
+	[ "$(uci -q get dhcp.odhcpd.piodir)" = /tmp/odhcpd-piodir ] || exit 0
+	uci -q set dhcp.odhcpd.piodir=/etc/odhcpd-piodir
+	uci -q commit dhcp
+	;;
+esac
+
+exit 0
