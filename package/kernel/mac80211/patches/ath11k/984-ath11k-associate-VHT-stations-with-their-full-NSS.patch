@@ -1,0 +1,88 @@
+From: Yury Ilyanok <yury.ilyanok@gmail.com>
+Subject: [PATCH] wifi: ath11k: associate VHT stations with their full NSS
+
+A VHT station can carry an Operating Mode element in its association
+request and ask for one spatial stream, then change to two with an
+Operating Mode Notification. Some TVs do this. The driver
+associated the peer with the one stream and later set WMI_PEER_NSS to two.
+The firmware (IPQ8074) then sends the peer nothing it can receive: every
+frame is lost until the station associates again.
+
+The same change is harmless when the peer was associated with two streams.
+So associate with the NSS from the station's capabilities, and apply a
+lower current value with WMI_PEER_NSS right after. HE stations are not
+affected and are left alone.
+
+Tested on IPQ8074 with a 2x2 station on a VHT80 AP under traffic.
+
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -2258,7 +2258,13 @@
+ 		    vht_mcs_mask[i])
+ 			max_nss = i + 1;
+ 	}
+-	arg->peer_nss = min(sta->deflink.rx_nss, max_nss);
++
++	/* The firmware does not raise the NSS of a peer above the one it was
++	 * associated with. An Operating Mode element can have lowered rx_nss
++	 * already, so associate with the capability; ath11k_peer_assoc_limit_nss()
++	 * applies the current value afterwards.
++	 */
++	arg->peer_nss = max_nss;
+ 	arg->rx_max_rate = __le16_to_cpu(vht_cap->vht_mcs.rx_highest);
+ 	arg->rx_mcs_set = __le16_to_cpu(vht_cap->vht_mcs.rx_mcs_map);
+ 	arg->rx_mcs_set = ath11k_peer_assoc_h_vht_limit(arg->rx_mcs_set, vht_mcs_mask);
+@@ -2974,6 +2980,26 @@
+ 	/* TODO: amsdu_disable req? */
+ }
+ 
++static void ath11k_peer_assoc_limit_nss(struct ath11k *ar,
++					struct ath11k_vif *arvif,
++					struct ieee80211_sta *sta,
++					const struct peer_assoc_params *arg)
++{
++	u32 nss = max_t(u32, 1, sta->deflink.rx_nss);
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (nss >= arg->peer_nss)
++		return;
++
++	ret = ath11k_wmi_set_peer_param(ar, sta->addr, arvif->vdev_id,
++					WMI_PEER_NSS, nss);
++	if (ret)
++		ath11k_warn(ar->ab, "failed to set STA %pM nss %d: %d\n",
++			    sta->addr, nss, ret);
++}
++
+ static int ath11k_setup_peer_smps(struct ath11k *ar, struct ath11k_vif *arvif,
+ 				  const u8 *addr,
+ 				  const struct ieee80211_sta_ht_cap *ht_cap,
+@@ -3166,6 +3192,8 @@
+ 		return;
+ 	}
+ 
++	ath11k_peer_assoc_limit_nss(ar, arvif, ap_sta, &peer_arg);
++
+ 	ret = ath11k_setup_peer_smps(ar, arvif, bss_conf->bssid,
+ 				     &ap_sta->deflink.ht_cap,
+ 				     le16_to_cpu(ap_sta->deflink.he_6ghz_capa.capa));
+@@ -4919,6 +4947,8 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	ath11k_peer_assoc_limit_nss(ar, arvif, sta, &peer_arg);
++
+ 	num_vht_rates = ath11k_mac_bitrate_mask_num_vht_rates(ar, band, mask);
+ 	num_he_rates = ath11k_mac_bitrate_mask_num_he_rates(ar, band, mask);
+ 	num_ht_rates = ath11k_mac_bitrate_mask_num_ht_rates(ar, band, mask);
+@@ -5193,6 +5223,8 @@
+ 			if (!wait_for_completion_timeout(&ar->peer_assoc_done, 1 * HZ))
+ 				ath11k_warn(ar->ab, "failed to get peer assoc conf event for %pM vdev %i\n",
+ 					    sta->addr, arvif->vdev_id);
++
++			ath11k_peer_assoc_limit_nss(ar, arvif, sta, &peer_arg);
+ 		}
+ 	}
+ 
