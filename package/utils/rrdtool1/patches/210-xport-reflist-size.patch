@@ -1,0 +1,17 @@
+rrd_xport: allocate the reference list for the type it holds
+
+The list holds unsigned long, the allocation counted int. On a 64 bit
+system "rrdtool xport" wrote past its end and crashed with some numbers
+of columns.
+
+--- a/src/rrd_xport.c
++++ b/src/rrd_xport.c
+@@ -340,7 +340,7 @@ rrd_xport_fn(image_desc_t *im,
+     }
+ 
+     /* a list of referenced gdes */
+-    ref_list = malloc(sizeof(int) * nof_xports);
++    ref_list = malloc(sizeof(*ref_list) * nof_xports);
+     if(ref_list == NULL)
+       return -1;
+ 
