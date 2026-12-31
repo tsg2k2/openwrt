@@ -173,7 +173,8 @@ define Device/verizon_cr1000a
 		ksmbd-server kmod-fs-ksmbd luci-app-ksmbd \
 		kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-net-ipheth \
 		sqm-scripts luci-app-sqm kmod-sched-cake kmod-ifb \
-		ddns-scripts luci-app-ddns adblock-fast luci-app-adblock-fast usteer luci-app-usteer ustp lldpd kmod-bonding \
+		ddns-scripts ddns-scripts-noip luci-app-ddns adblock-fast luci-app-adblock-fast \
+		https-dns-proxy luci-app-https-dns-proxy usteer luci-app-usteer ustp lldpd kmod-bonding \
 		block-mount kmod-usb-storage kmod-usb-storage-uas \
 		kmod-fs-exfat exfat-fsck exfat-mkfs kmod-fs-vfat dosfstools kmod-fs-ntfs3 \
 		kmod-nls-cp437 kmod-nls-iso8859-1 kmod-nls-utf8 \

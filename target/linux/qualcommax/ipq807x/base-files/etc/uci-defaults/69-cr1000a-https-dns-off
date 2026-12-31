@@ -1,0 +1,24 @@
+. /lib/functions.sh
+
+board=$(board_name)
+
+# https-dns-proxy (encrypted DNS) ships installed but off: once running it
+# sends every DNS query of the network to the resolvers in its configuration
+# (Cloudflare and Google by default) instead of the provider's servers. Turn
+# it on under Services -> HTTPS DNS Proxy or `/etc/init.d/https-dns-proxy
+# enable`. Done once (https-dns-proxy.config.shipped_off marks it), so a
+# user's choice is kept across upgrades.
+case "$board" in
+verizon,cr1000a)
+	[ -x /etc/init.d/https-dns-proxy ] || exit 0
+	[ -n "$(uci -q get https-dns-proxy.config.shipped_off)" ] && exit 0
+	# a config that came with an upgrade and sends dnsmasq to the proxy is in use:
+	# off, every DNS query of the network would fail
+	uci -q show dhcp | grep -q '\.doh_server=' ||
+		/etc/init.d/https-dns-proxy disable
+	uci -q set https-dns-proxy.config.shipped_off=1
+	uci -q commit https-dns-proxy
+	;;
+esac
+
+exit 0
