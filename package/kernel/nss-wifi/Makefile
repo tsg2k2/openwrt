@@ -1,6 +1,6 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=nss-wifi
-PKG_RELEASE:=113
+PKG_RELEASE:=114
 PKG_LICENSE:=GPL-2.0
 include $(INCLUDE_DIR)/kernel.mk
 include $(INCLUDE_DIR)/package.mk

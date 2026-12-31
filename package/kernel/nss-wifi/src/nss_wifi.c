@@ -3511,13 +3511,24 @@ static void nss_wifi_band_defaults(struct nss_wifi *nw, int n, int ifindex)
 						    : min((nw->lanebuf[n] + 1) / 2, NSS_WIFI_INFLIGHT_SOC);
 }
 
+/* Why a lane is not ready. Said once, and again only when the reason changes. */
+enum { LANE_SAID_NOTHING, LANE_SAID_NO_HANDOFF, LANE_SAID_FW_DOWN, LANE_SAID_NO_VIF };
+
+static bool nss_wifi_lane_say(struct nss_wifi *nw, int n, u8 why)
+{
+	if (nw->lane_said[n] == why)
+		return false;
+	nw->lane_said[n] = why;
+	return true;
+}
+
 /*
  * Whether device-tree lane n can run now: its device published its TX handoff (TXGEOM
  * of_phandle; *slot) and its radio has an AP (TDEV: valid, this pdev, an AP; *ifx). Read-only
  * (ath11k's tables), so it may run at any time. -EAGAIN while the device or the AP is missing,
- * -ENOLINK while the device's firmware is down.
+ * -ENOLINK while the device's firmware is down. say: log the reason, when it is a new one.
  */
-static int nss_wifi_lane_ready(struct nss_wifi *nw, int n, int *slot, int *ifx, bool loud)
+static int nss_wifi_lane_ready(struct nss_wifi *nw, int n, int *slot, int *ifx, bool say)
 {
 	struct device *dev = nw->nss_wifi_device;
 	u32 ph = nw->lane_dt[n].wifi->phandle;
@@ -3534,13 +3545,13 @@ static int nss_wifi_lane_ready(struct nss_wifi *nw, int n, int *slot, int *ifx, 
 		memunmap(g);
 	}
 	if (s < 0) {
-		if (loud)
+		if (say && nss_wifi_lane_say(nw, n, LANE_SAID_NO_HANDOFF))
 			dev_info(dev, "lane %d: waiting for %pOFn to publish its TX handoff\n",
 				 n, nw->lane_dt[n].wifi);
 		return -EAGAIN;
 	}
 	if (!ath11k_nss_slot_alive(s)) {	/* crashed, or its recovery failed: stale tables */
-		if (loud)
+		if (say && nss_wifi_lane_say(nw, n, LANE_SAID_FW_DOWN))
 			dev_info(dev, "lane %d: %pOFn's firmware is down\n",
 				 n, nw->lane_dt[n].wifi);
 		return -ENOLINK;
@@ -3586,11 +3597,13 @@ static int nss_wifi_lane_ready(struct nss_wifi *nw, int n, int *slot, int *ifx, 
 		memunmap(v);
 	}
 	if (x <= 0) {
-		if (loud)
+		if (say && nss_wifi_lane_say(nw, n, LANE_SAID_NO_VIF))
 			dev_info(dev, "lane %d: waiting for an AP or an associated station on %pOFn radio %u\n",
 				 n, nw->lane_dt[n].wifi, nw->lane_dt[n].radio);
 		return -EAGAIN;
 	}
+	if (say)
+		nw->lane_said[n] = LANE_SAID_NOTHING;
 	*slot = s;
 	*ifx = x;
 	return 0;
@@ -3606,13 +3619,13 @@ static int nss_wifi_lane_ready(struct nss_wifi *nw, int n, int *slot, int *ifx, 
  */
 #define NSS_WIFI_LANE_WAIT_S	75u	/* > a 60 s DFS CAC: the radios' APs come up together otherwise */
 
-static int nss_wifi_resolve_lanes(struct nss_wifi *nw, struct device *dev, bool loud)
+static int nss_wifi_resolve_lanes(struct nss_wifi *nw)
 {
 	int slot[4], ifx[4], n, li = 0;
 	u32 missing = 0, waiting = 0;
 
 	for (n = 0; n < nw->nss_wifi_nlanes; n++) {
-		int rc = nss_wifi_lane_ready(nw, n, &slot[n], &ifx[n], loud);
+		int rc = nss_wifi_lane_ready(nw, n, &slot[n], &ifx[n], true);
 
 		if (rc == -EAGAIN)
 			waiting |= BIT(n);
@@ -3696,13 +3709,8 @@ static void nss_wifi_arm_fn(struct work_struct *work)
 	if (!nw->nss_wifi_arm_wanted || nw->nss_wifi_arm_failed || nw->nss_wifi_core_stopped || nw->nss_wifi_granted)
 		goto out;
 	if (!nw->nss_wifi_armed_ok) {
-		/* say what it waits for once a minute, not on every re-try */
-		bool loud = !nw->nss_wifi_wait_logged || time_after(jiffies, nw->nss_wifi_wait_logged + 60 * HZ);
-
 		nss_tables_publish_rings(nw);	/* the radios' rings, as ath11k has them now */
-		rc = nss_wifi_resolve_lanes(nw, dev, loud);
-		if (loud)
-			nw->nss_wifi_wait_logged = jiffies;
+		rc = nss_wifi_resolve_lanes(nw);
 		if (rc == -EAGAIN) {
 			schedule_delayed_work(&nw->nss_wifi_arm_work, msecs_to_jiffies(NSS_WIFI_ARM_RETRY_MS));
 			goto out;
@@ -3839,7 +3847,7 @@ static ssize_t arm_store(struct device *dev, struct device_attribute *attr, cons
 		rc = -EALREADY;
 	} else {
 		nw->nss_wifi_arm_wanted = true;
-		nw->nss_wifi_wait_logged = 0;
+		memset(nw->lane_said, LANE_SAID_NOTHING, sizeof(nw->lane_said));
 		mod_delayed_work(system_wq, &nw->nss_wifi_arm_work, 0);
 	}
 	mutex_unlock(&nw->nss_wifi_arm_lock);

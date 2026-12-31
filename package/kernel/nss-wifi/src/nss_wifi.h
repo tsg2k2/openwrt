@@ -243,7 +243,7 @@ struct nss_wifi {
 	bool nss_wifi_arm_wanted;
 	bool nss_wifi_arm_failed;
 	int nss_wifi_grant_tries;
-	unsigned long nss_wifi_wait_logged;
+	u8 lane_said[4];	/* why each lane is not ready, as last logged */
 
 	/* copies of nss_wifi.c's templates, so each callback finds this instance (container_of) */
 	struct notifier_block reboot_nb, netdev_nb;
