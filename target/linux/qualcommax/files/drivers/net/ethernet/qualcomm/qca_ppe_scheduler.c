@@ -553,6 +553,11 @@ static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv)
 	       FIELD_PREP(PPE_AC_SHARED_CEILING, priv->data->qm_ceiling);
 }
 
+static bool ppe_speed_is_deep(int speed)
+{
+	return !speed || speed >= SPEED_1000;
+}
+
 /* A user port is the bottleneck whenever its link is slower than the sender's,
  * a gigabit WAN behind a 2.5G client being the common case, and the limit the
  * other queues are given is under a millisecond of a gigabit. TCP loses its
@@ -560,7 +565,8 @@ static u32 ppe_ac_uni_default(struct qca_ppe_priv *priv)
  * carries 115 Mbit/s and six 506. The largest dynamic share, up to 1200
  * buffers as the in-kernel ppe driver has it, carries 519 and 903 for one
  * millisecond more RTT, and being a share of what is free it still leaves room
- * for the other ports.
+ * for the other ports. Those buffers are 2.5 ms of a gigabit but 25 of a
+ * hundred megabits, so a slower link keeps the limit of the other queues.
  */
 u32 ppe_ac_queue_default(struct qca_ppe_priv *priv, u32 queue)
 {
@@ -570,8 +576,12 @@ u32 ppe_ac_queue_default(struct qca_ppe_priv *priv, u32 queue)
 	for (i = 0; d->qm_port_ceiling && i < ARRAY_SIZE(port_l0); i++) {
 		const struct port_l0_params *p = &port_l0[i];
 
-		if (p->port != d->loopback_port && queue >= p->ucast_base &&
-		    queue < p->ucast_base + p->ucast_count)
+		if (queue < p->ucast_base ||
+		    queue >= p->ucast_base + p->ucast_count)
+			continue;
+
+		if (p->port != d->loopback_port &&
+		    ppe_speed_is_deep(READ_ONCE(priv->port_speed[p->port])))
 			return PPE_AC_EN | PPE_AC_FORCE_AC_EN |
 			       PPE_AC_SHARED_DYNAMIC |
 			       FIELD_PREP(PPE_AC_SHARED_WEIGHT,
@@ -2293,6 +2303,21 @@ static void ppe_port_queue_limit_set(struct qca_ppe_priv *priv, int port)
 {
 	guard(mutex)(&priv->aqm.lock);
 
+	__ppe_port_queue_limit_set(priv, port);
+	ppe_aqm_rebuild(priv);
+}
+
+/* Called as the link comes up, with the queues still gated. */
+void ppe_port_queue_speed_set(struct qca_ppe_priv *priv, int port, int speed)
+{
+	guard(mutex)(&priv->aqm.lock);
+
+	if (ppe_speed_is_deep(priv->port_speed[port]) == ppe_speed_is_deep(speed)) {
+		WRITE_ONCE(priv->port_speed[port], speed);
+		return;
+	}
+
+	WRITE_ONCE(priv->port_speed[port], speed);
 	__ppe_port_queue_limit_set(priv, port);
 	ppe_aqm_rebuild(priv);
 }

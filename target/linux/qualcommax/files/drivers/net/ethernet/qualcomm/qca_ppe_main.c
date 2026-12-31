@@ -1910,6 +1910,8 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 	ppe_mib_fold(priv, port);
 	spin_unlock_bh(&priv->mib_lock);
 
+	ppe_port_queue_speed_set(priv, port, speed);
+
 	switch (interface) {
 	case PHY_INTERFACE_MODE_SGMII:
 	case PHY_INTERFACE_MODE_QSGMII:

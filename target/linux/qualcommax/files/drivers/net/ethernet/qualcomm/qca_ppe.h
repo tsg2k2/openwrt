@@ -1709,6 +1709,8 @@ struct qca_ppe_priv {
 	u16 mirror_ref[2];
 	u8 mirror_dir_ref[QCA_PPE_MAX_PORTS][2];
 	struct ppe_port_shaper shaper[QCA_PPE_MAX_PORTS];
+	/* link speed the port's queues are sized for, 0 = not known yet */
+	int port_speed[PPE_NUM_PORTS];
 	/* the pause each port's link resolved, which shaping overrides */
 	bool port_tx_pause[PPE_NUM_PORTS];
 	/* Each egress admission group's kind, depth in buffers and ports; a
@@ -1872,6 +1874,7 @@ int qca_ppe_setup_tc(struct dsa_switch *ds, int port, enum tc_setup_type type,
 		     void *type_data);
 int qca_ppe_devlink_sb_setup(struct dsa_switch *ds);
 u32 ppe_ac_queue_default(struct qca_ppe_priv *priv, u32 queue);
+void ppe_port_queue_speed_set(struct qca_ppe_priv *priv, int port, int speed);
 u32 qca_ppe_queue_ac_set(struct qca_ppe_priv *priv, u32 queue, int dynamic,
 			 u32 weight, u32 ceiling);
 int qca_ppe_devlink_sb_pool_get(struct dsa_switch *ds, unsigned int sb_index,
