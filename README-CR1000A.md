@@ -45,7 +45,7 @@ The images land in `bin/targets/qualcommax/ipq807x/`:
 | NSS Wi-Fi offload firmware | Built from [nss-wifi-firmware](https://github.com/tsg2k2/nss-wifi-firmware) by `package/firmware/nss-wifi-firmware`, with the Ubicom32 cross toolchain built as host packages (`package/devel/ubi32-binutils`, `ubi32-gcc`). The build checks the image against the hash that repository certifies, so a mismatch fails the build instead of producing untested firmware. |
 | MoCA driver and firmware | The `mxl` feed, [kmod-phy-mxl371x](https://github.com/tsg2k2/kmod-phy-mxl371x); its `mxl-firmware` package downloads the firmware from [mxl371x-firmware](https://github.com/tsg2k2/mxl371x-firmware). |
 | MoCA and NSS pages in LuCI | The `luci_moca` and `luci_nss` feeds: [luci-app-moca](https://github.com/tsg2k2/luci-app-moca), [luci-app-nss](https://github.com/tsg2k2/luci-app-nss). |
-| LuCI | The `luci` feed, a [fork](https://github.com/tsg2k2/luci) that adds EEE, green Ethernet and downshift to the device dialog. |
+| LuCI | The `luci` feed, a [fork](https://github.com/tsg2k2/luci) that adds EEE, green Ethernet and downshift to the device dialog, draws the statistics in the browser and fits the status pages to a phone. |
 | Everything else | The OpenWrt feeds, pinned in `feeds.conf.default` to the commits the release was built from. |
 
 ## Install
@@ -68,3 +68,8 @@ The images land in `bin/targets/qualcommax/ipq807x/`:
   the flow control. To turn it on: Network → Interfaces → Devices → lan10g.
 - **MoCA** is part of `br-lan`. Its chip joins the coax network when the `moca` port comes up
   and leaves it about ten seconds after the port goes down.
+- **MoCA transmit power control** is in mode 2. With it off and the router as network
+  coordinator, an adapter that restarts can join without passing traffic.
+- **Port queues** are deeper from a gigabit up, so a faster client does not lose packets into
+  a 1 Gbit/s WAN. To set a size: Network → NSS WiFi Offload → Priority → Upload buffer.
+- **DNS over HTTPS** (`https-dns-proxy`) and the No-IP updater are installed, both off.
